@@ -1,8 +1,8 @@
 """City reviews must remain bound to the analyzed bytes and reviewed interval."""
 import copy
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 
 import pandas as pd
 import pytest
@@ -10,7 +10,6 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from modules.pipeline import MANIFEST_NAME, atomic_json
 from modules.quality import video_metadata
-
 
 CITY = "geonames:2820256"
 SOURCE = "a" * 64

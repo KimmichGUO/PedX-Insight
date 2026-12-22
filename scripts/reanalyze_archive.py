@@ -1,12 +1,10 @@
 """Durable, private archive reanalysis. Never publishes or verifies filming location."""
 import argparse
-from contextlib import contextmanager
 import csv
 import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import re
 import shutil
 import signal
@@ -14,7 +12,10 @@ import subprocess
 import sys
 import time
 import uuid
-from datetime import datetime, timezone
+from collections import Counter
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 READY = "ready_for_reanalysis_location_pending"
@@ -22,7 +23,7 @@ MIN_FREE_BYTES = 20 * 1024 ** 3
 
 
 def now():
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def digest(path):
@@ -85,15 +86,30 @@ def number(value):
     return parsed
 
 
+def needs_work(args, job):
+    """A finished job does not count against --limit."""
+    try:
+        state = json.loads((Path(args.work_root) / "state" / ("video-" + job["key"] + ".json"))
+                           .read_text(encoding="utf-8"))
+        status = state.get("status")
+        if status == "complete_review_pending":
+            return False
+        media = Path(args.work_root) / "media" / job["key"] / (job["name"] + "_" + job["video_id"] + ".mp4")
+        return not (args.prepare_only and status == "media_ready" and
+                    reusable_media(state, media, media.with_name(media.name + ".info.json"), job))
+    except (OSError, ValueError, AttributeError):
+        return True
+
+
 def select_jobs(args):
     with args.queue.open(newline="", encoding="utf-8-sig") as stream:
-        rows = list(csv.DictReader(stream))
-    eligible = [row for row in rows if row.get("queue_status") == READY]
-    counts = {row.get("video"): sum(other.get("video") == row.get("video") for other in eligible)
-              for row in eligible}
+        # A short row yields None for its missing cells.
+        rows = [{key: (value or "").strip() if isinstance(value, (str, type(None))) else value
+                 for key, value in row.items()} for row in csv.DictReader(stream)]
+    counts = Counter(row.get("video", "") for row in rows if row.get("queue_status") == READY)
     jobs, skipped = [], []
     for index, row in enumerate(rows, 2):
-        link = row.get("video", "").strip()
+        link = row.get("video", "")
         if args.video_id and link != args.video_id:
             continue
         try:
@@ -101,15 +117,15 @@ def select_jobs(args):
                 raise ValueError("queue_status is blocked")
             if not re.fullmatch(r"[A-Za-z0-9_-]{11}", link) or counts[link] != 1:
                 raise ValueError("Video ID must be a unique bare 11-character YouTube ID")
-            name = row.get("name", "").strip()
+            name = row.get("name", "")
             if (not name or "_" in name or name in {".", ".."} or
                     re.search(r'[<>:"/\\|?*\x00-\x1f]', name) or name.endswith((".", " "))):
                 raise ValueError("Existing analysis name must be a safe underscore-free filename")
             start, end = number(row.get("start_time")), number(row.get("end_time"))
             if end <= start:
                 raise ValueError("An explicit end greater than start is required")
-            job = {"video_id": link, "name": name, "city": row.get("city", "").strip(),
-                   "country": row.get("country", "").strip(), "queue_row": index,
+            job = {"video_id": link, "name": name, "city": row.get("city", ""),
+                   "country": row.get("country", ""), "queue_row": index,
                    "historical_window": {"start": start, "end": end},
                    "requested_window": {"start": start, "end": end},
                    "scope": "pilot" if args.clip_seconds is not None else "full_mapped_interval"}
@@ -124,11 +140,16 @@ def select_jobs(args):
         except (ValueError, TypeError) as error:
             skipped.append({"queue_row": index, "video_id": link, "reason": str(error)})
     limit = 1 if args.prepare_only else args.limit
-    return jobs[:limit] if limit else jobs, skipped
+    if limit:
+        finished = [job for job in jobs if not needs_work(args, job)]
+        skipped += [{"queue_row": job["queue_row"], "video_id": job["video_id"], "reason": "no work needed"}
+                    for job in finished]
+        jobs = [job for job in jobs if job not in finished][:limit]
+    return jobs, skipped
 
 
 def run_command(command, *, cwd, env, log_path=None, timeout=None):
-    options = dict(cwd=cwd, env=env, text=True, encoding="utf-8", errors="replace")
+    options = {"cwd": cwd, "env": env, "text": True, "encoding": "utf-8", "errors": "replace"}
 
     def execute(stdout, stderr):
         if timeout is None:
@@ -145,7 +166,7 @@ def run_command(command, *, cwd, env, log_path=None, timeout=None):
                     taskkill = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "taskkill.exe"
                     try:
                         subprocess.run([str(taskkill), "/PID", str(process.pid), "/T", "/F"],
-                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False)
                     except (OSError, subprocess.TimeoutExpired):
                         process.kill()
                 else:
@@ -264,7 +285,7 @@ def run_worker(args, runner=run_command, sleeper=time.sleep):
         path.mkdir(parents=True, exist_ok=True)
         if not path.resolve().is_relative_to(args.work_root):
             raise ValueError("Work directories must not redirect outside the work root")
-    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONIOENCODING="utf-8")
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
     if args.device == "cpu":
         env["CUDA_VISIBLE_DEVICES"] = ""
     with batch_lock(args.work_root / "state" / "batch.lock"):
@@ -281,7 +302,7 @@ def run_worker(args, runner=run_command, sleeper=time.sleep):
             except (OSError, ValueError, TypeError, KeyError):
                 batch["jobs"][path.stem] = {"status": "state_unreadable", "state_path": str(path)}
         atomic_json(batch_path, batch)
-        if not jobs:
+        if not jobs and not any(item["reason"] == "no work needed" for item in skipped):
             raise ValueError("No selected rows meet the ready queue contract")
         failures = 0
         for job in jobs:
@@ -301,6 +322,8 @@ def run_worker(args, runner=run_command, sleeper=time.sleep):
                 atomic_json(batch_path, batch)
                 failures += 1
                 continue
+
+            # Called only within this iteration, so it always sees the current job.
             def save():
                 state["updated_at"] = now()
                 atomic_json(state_path, state)
@@ -313,6 +336,7 @@ def run_worker(args, runner=run_command, sleeper=time.sleep):
             results_root = args.work_root / "results" / job["key"]
             folder = results_root / media.stem
             log_path = args.work_root / "logs" / (job["key"] + ".log")
+            state.pop("error", None)  # it describes an earlier attempt
             state["attempts"].append({"started_at": now(), "device": args.device, "prepare_only": args.prepare_only})
             try:
                 disk_guard(args.work_root)
@@ -339,7 +363,7 @@ def run_worker(args, runner=run_command, sleeper=time.sleep):
                             "--retry-sleep", "http:exp=1:8", "--retry-sleep", "fragment:exp=1:8",
                             "--downloader-args", "ffmpeg_i:-rw_timeout 30000000",
                             "-f", "bestvideo[height<=720][vcodec^=avc1]/bestvideo[height<=720]/bestvideo",
-                            "--remux-video", "mp4", "--download-sections", f"*{window['start']:g}-{window['end']:g}",
+                            "--remux-video", "mp4", "--download-sections", f"*{window['start']!r}-{window['end']!r}",
                             "--force-keyframes-at-cuts", "-o", str(target),
                             "https://www.youtube.com/watch?v=" + job["video_id"]]
                         runner(command, cwd=REPO, env=env, log_path=log_path, timeout=download_timeout)
@@ -363,8 +387,8 @@ def run_worker(args, runner=run_command, sleeper=time.sleep):
                 save()
                 child_env = wait_for_gpu(args, env, runner, sleeper)
                 window = job["requested_window"]
-                child_env.update(PEDX_RESULTS_ROOT=str(results_root), PEDX_CLIP_START_SECONDS=f"{window['start']:g}",
-                                 PEDX_CLIP_END_SECONDS=f"{window['end']:g}")
+                child_env.update(PEDX_RESULTS_ROOT=str(results_root), PEDX_CLIP_START_SECONDS=repr(window["start"]),
+                                 PEDX_CLIP_END_SECONDS=repr(window["end"]))
                 state.update(status="analyzing", analysis={"status": "running"})
                 save()
                 runner([args.python, "-B", str(REPO / "main.py"), "--mode", "single_all", "--resume-failed",

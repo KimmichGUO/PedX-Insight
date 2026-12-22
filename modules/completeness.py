@@ -33,7 +33,7 @@ def missing_outputs(folder_path):
 
 def publication_issues(folder_path, *, allow_legacy=True):
     """Verify new runs; retain pre-manifest folders only as legacy audit rows."""
-    from modules.pipeline import read_manifest, stage_current, STAGES
+    from modules.pipeline import STAGES, read_manifest, stage_current
     missing = missing_outputs(folder_path)
     if missing:
         return missing

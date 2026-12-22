@@ -1,6 +1,6 @@
 """Ambiguous source/city joins must never depend on mapping row order."""
-from pathlib import Path
 import sys
+from pathlib import Path
 
 import pandas as pd
 import pytest

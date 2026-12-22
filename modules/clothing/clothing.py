@@ -1,10 +1,14 @@
+import os
+
 import cv2
 import pandas as pd
-import os
-from ultralytics import YOLO
-import math
 import torch
+from ultralytics import YOLO
+
+from modules.detection import NMS
+from modules.frames import frames_at
 from modules.paths import RESULTS_ROOT
+
 
 def run_clothing_detection(
     video_path,
@@ -48,12 +52,6 @@ def run_clothing_detection(
     df.sort_values(by=["frame_id", "track_id"], inplace=True)
 
     cap = cv2.VideoCapture(video_path)
-    fps = cap.get(cv2.CAP_PROP_FPS)
-    if fps <= 0:
-        fps = 30
-
-    analyze_every_n_frames = max(1, math.ceil(fps * analyze_interval_sec))
-
     model = YOLO("modules/clothing/deepfashion2_yolov8s-seg.pt")
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model.to(device)
@@ -77,29 +75,27 @@ def run_clothing_detection(
         boxBArea = (boxB[2] - boxB[0]) * (boxB[3] - boxB[1])
         return interArea / float(boxAArea + boxBArea - interArea + 1e-5)
 
+    # [B1] is already at the analysis cadence. Its frame_id is 1-based.
     frame_cache = {}
-    for frame_id in sorted(df["frame_id"].unique()):
-        if frame_id % analyze_every_n_frames != 0:
+    for position, frame in frames_at(cap, [frame_id - 1 for frame_id in grouped.groups]):
+        if frame is None:
             continue
-        cap.set(cv2.CAP_PROP_POS_FRAMES, frame_id - 1)
-        ret, frame = cap.read()
-        if not ret:
-            continue
-        yolo_results = model.predict(frame, conf=0.25, show=False)[0]
+        yolo_results = model.predict(frame, conf=0.25, show=False, **NMS)[0]
         boxes = yolo_results.boxes.xyxy.cpu().numpy()
         clss = yolo_results.boxes.cls.cpu().numpy().astype(int)
         detections = [{"box": boxes[i], "cls": clss[i], "name": class_names[clss[i]]} for i in range(len(boxes))]
-        frame_cache[frame_id] = detections
+        frame_cache[position + 1] = detections
 
     for frame_id, group in grouped:
-        analysis_frame_id = (frame_id // analyze_every_n_frames) * analyze_every_n_frames
-        detections = frame_cache.get(analysis_frame_id, [])
+        detections = frame_cache.get(frame_id)
         for _, row in group.iterrows():
             track_id = row["track_id"]
             x1, y1, x2, y2 = map(int, [row["x1"], row["y1"], row["x2"], row["y2"]])
             person_box = [x1, y1, x2, y2]
-            clothing_flags = {name: 0 for name in class_names.values()}
-            for det in detections:
+            # NA, not 0, when the frame could not be decoded.
+            missing = pd.NA if detections is None else 0
+            clothing_flags = dict.fromkeys(class_names.values(), missing)
+            for det in detections or []:
                 if iou(person_box, det["box"]) > 0.1:
                     clothing_flags[det["name"]] = 1
             result = {
@@ -111,5 +107,6 @@ def run_clothing_detection(
 
     cap.release()
     results_df = pd.DataFrame(results, columns=["frame_id", "track_id"] + list(class_names.values()))
+    results_df = results_df.astype(dict.fromkeys(class_names.values(), "Int64"))
     results_df.to_csv(output_csv_path, index=False)
     print(f"\nClothing detection results saved to {output_csv_path}")

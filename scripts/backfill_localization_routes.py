@@ -18,7 +18,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
-from modules.localization.localize import _extract_position  # noqa: E402
+from modules.localization.localize import _extract_position
 
 FIELDNAMES = ["video_name", "city", "lat", "lon", "confidence_level", "confidence_spread_m",
               "street_names", "source", "status", "result_json", "candidates",

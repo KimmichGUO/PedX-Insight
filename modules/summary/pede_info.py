@@ -1,5 +1,7 @@
-import pandas as pd
 import os
+
+import pandas as pd
+
 from modules.paths import RESULTS_ROOT
 
 OUTPUT_COLUMNS = [

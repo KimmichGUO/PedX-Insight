@@ -3,7 +3,8 @@
 Design rules (2026-10, see modules/stats_utils.py for the reasoning):
 
   * Pedestrians are clustered in cities. Every group rate is published with its n, its
-    number of cities, and a CLUSTER-bootstrap 95% CI (whole cities resampled). A rate
+    number of cities, and a cluster-robust t 95% CI with cities as clusters (blank at 0 or
+    100 percent). Pearson r has a cluster-bootstrap CI (whole cities resampled). A rate
     resting on fewer than MIN_N observations or MIN_CLUSTERS cities is written BLANK
     (the Visualizer importer skips blank cells) with its n still shown.
   * NA is not 0. risky_crossing is NA when no signal state was observed; every rate is
@@ -16,7 +17,9 @@ Design rules (2026-10, see modules/stats_utils.py for the reasoning):
     study (crossing_*.csv); the measured counterpart is measured_crossing_speed_mps.
   * City-level correlations are computed on ONE ROW PER CITY. Socio-economic covariates
     are constant within a city, so correlating them over video rows counts a city with
-    three videos three times.
+    three videos three times. City rates are pooled from pedestrian rows. A pair of
+    country-level covariates uses one row per country. A pair with one country-level
+    variable has a p-value clustered by country.
 
 Column names consumed by PedX-Visualizer/scripts/aggregate-csv-data.js are preserved;
 added columns (<metric>_n, _n_clusters, _ci_low, _ci_high) are ignored by it.
@@ -27,22 +30,36 @@ statistics_inferential.py.
 import itertools
 import json
 import os
+import sys
 
 import matplotlib
+
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import seaborn as sns
+import statsmodels.api as sm
 from matplotlib.backends.backend_pdf import PdfPages
 from scipy import stats
 
-from modules.provenance import git_state, utc_now
 from modules.paths import SUMMARY_ROOT
+from modules.provenance import git_state, utc_now
 from modules.quality import apply_metric_policy
-from modules.stats_utils import (AGE_LABELS, MIN_CLUSTERS, MIN_N, age_band, bh_fdr,
-                                 city_cluster_id, cluster_bootstrap_ci, city_level,
-                                 rate_columns, rate_with_ci)
+from modules.stats_utils import (
+    AGE_LABELS,
+    MIN_CLUSTERS,
+    MIN_CLUSTERS_FOR_CI,
+    MIN_N,
+    age_band,
+    bh_fdr,
+    city_cluster_id,
+    city_level,
+    cluster_corr_ci,
+    drop_conflicting_videos,
+    rate_columns,
+    rate_with_ci,
+)
 
 OUT = SUMMARY_ROOT
 # No CreationDate: identical results give byte-identical PDFs, so the tracked summary_data/
@@ -55,10 +72,12 @@ MIN_SPEED_CROSSERS = 5
 # modules/risky_crossing/risky_crossing.py). Below this share of determinable crossings
 # the ratio rests on a subsample biased toward detector-friendly scenes.
 MIN_RISKY_COVERAGE = 0.25
-# A city contributes to a continent rate only with this many observations of the metric.
+# A city contributes to a continent rate or a city correlation only with this many observations.
 MIN_CITY_N = 5
 # City-level correlations need at least this many cities with both values.
 MIN_CITIES_CORR = 8
+COUNTRY_COVARIATES = ["population_country", "traffic_mortality", "literacy_rate", "avg_height",
+                      "med_age", "gini"]
 CROSSWALK_VALIDITY_NOTE = "Presence validation does not validate geometry or global transfer; only eligible observations are included."
 
 
@@ -80,7 +99,8 @@ EMPTY_SCHEMAS = {
     "continent_stats.csv": _rate_schema(["continent"], ["risky_crossing_rate(%)", "run_red_light_rate(%)"]),
     "crosswalk_coeff.csv": _rate_schema(["continent"], ["crosswalk_usage_ratio", "crosswalk_prob"]) + ["validity_note", "crosswalk_coeff"],
     "crossing_stats.csv": _rate_schema(["continent"], ["avg_crossing_speed"]) + ["avg_decision_time", "avg_decision_time_n_clusters", "imported_crossing_speed", "imported_crossing_speed_n_clusters", "crossing_speed_source", "decision_time_source"],
-    "city_correlations.csv": ["var_x", "var_y", "spearman_rho", "p_value", "n_cities", "q_value_bh"],
+    "city_correlations.csv": ["var_x", "var_y", "spearman_rho", "p_value", "n_cities", "q_value_bh",
+                              "n_countries", "unit"],
 }
 
 
@@ -93,18 +113,26 @@ def save_csv(df, filename):
     print(f"CSV saved: {filename}")
 
 
+def remove_stale(filename):
+    """A skipped figure must not leave the figure of an earlier run next to the new CSV."""
+    if os.path.exists(filename):
+        os.remove(filename)
+
+
 def save_bar_chart_pdf(df, x_col, y_cols, filename, title="Bar Chart", ylabel="Rate"):
-    """Grouped bars with cluster-bootstrap CI error bars and n under each bar.
+    """Grouped bars with clustered CI error bars and n under each bar.
 
     Blank (under-powered) cells are drawn as an empty slot labelled with their n, so a
     missing bar is visibly 'not enough data', not 'zero'.
     """
     if df is None or df.empty or x_col not in df.columns:
         print(f"PDF skipped (no data): {filename}")
+        remove_stale(filename)
         return
     y_cols = [c for c in y_cols if c in df.columns]
     if not y_cols:
         print(f"PDF skipped (no metric columns): {filename}")
+        remove_stale(filename)
         return
 
     x = np.arange(len(df))
@@ -135,7 +163,7 @@ def save_bar_chart_pdf(df, x_col, y_cols, filename, title="Bar Chart", ylabel="R
                         xytext=(0, 2), textcoords="offset points")
     ax.set_xticks(x)
     ax.set_xticklabels(df[x_col].astype(str), rotation=45, ha="right")
-    ax.set_title(title + "\n(error bars: 95% CI, cities resampled; none when k < 5 cities)")
+    ax.set_title(title + "\n(error bars: 95% CI clustered on cities; a blank CI draws none)")
     ax.set_ylabel(ylabel)
     ax.legend()
     fig.tight_layout()
@@ -166,8 +194,9 @@ def rates_for_masks(df, label_col, masks, *, pct=True):
     return pd.DataFrame(rows)
 
 
-def city_weighted_row(frame, metrics, *, scale=1.0, names=None, min_city_n=MIN_CITY_N):
-    """Mean of per-city rates (each city weighted equally) with a bootstrap CI over cities.
+def city_weighted_row(frame, metrics, *, scale=1.0, names=None, min_city_n=MIN_CITY_N,
+                      bounds=(0.0, 1.0)):
+    """Mean of per-city rates (each city weighted equally) with a t interval over cities.
 
     `<m>_n` is the number of observations behind the cities used; `<m>_n_clusters` the
     number of cities that met `min_city_n`.
@@ -180,13 +209,71 @@ def city_weighted_row(frame, metrics, *, scale=1.0, names=None, min_city_n=MIN_C
         g = pd.DataFrame({"v": vals, "c": frame["cluster"]}).dropna().groupby("c")["v"]
         per_city = g.mean()[g.count() >= min_city_n]
         n_obs = int(g.count()[g.count() >= min_city_n].sum())
-        r = rate_with_ci(per_city.values, per_city.index, scale=scale, min_n=MIN_CLUSTERS)
+        r = rate_with_ci(per_city.values, per_city.index, scale=scale, min_n=MIN_CLUSTERS,
+                         bounds=bounds)
         row[col] = r["estimate"]
         row[f"{col}_n"] = n_obs
         row[f"{col}_n_clusters"] = r["n_clusters"]
         row[f"{col}_ci_low"] = r["ci_low"]
         row[f"{col}_ci_high"] = r["ci_high"]
     return row
+
+
+def pooled_city_rates(ped, vid):
+    """Events / determined pedestrians per city; blank below MIN_CITY_N.
+
+    Risky crossing only counts videos with at least MIN_RISKY_COVERAGE determinable crossings.
+    """
+    covered = vid.loc[vid["risky_crossing_coverage"] >= MIN_RISKY_COVERAGE, "video_name"]
+    frame = ped[["cluster"] + RATE_METRICS].copy()
+    frame["risky_crossing"] = frame["risky_crossing"].where(ped["city_link"].isin(covered))
+    grouped = frame.groupby("cluster")[RATE_METRICS]
+    rates = grouped.mean().where(grouped.count() >= MIN_CITY_N)
+    return rates.rename(columns={m: f"{m}_ratio" for m in RATE_METRICS})
+
+
+def _clustered_spearman(sub, a, b):
+    """Spearman rho over city rows, with a p-value clustered by country (t, countries - 1 df)."""
+    z = sub[[a, b]].rank()
+    z = (z - z.mean()) / z.std(ddof=0)
+    fit = sm.OLS(z[b].to_numpy(), sm.add_constant(z[a].to_numpy())).fit(
+        cov_type="cluster", cov_kwds={"groups": pd.factorize(sub["country"])[0]}, use_t=True)
+    return float(fit.params[1]), float(fit.pvalues[1])
+
+
+def city_correlations(city, var_list, pedx):
+    """Spearman correlation of every pair; BH q-values over the pairs with a PedX metric.
+
+    `city` holds one row per city and a `country` column.
+    """
+    rows = []
+    for a, b in itertools.combinations(var_list, 2):
+        n_country_vars = (a in COUNTRY_COVARIATES) + (b in COUNTRY_COVARIATES)
+        sub = city[[a, b, "country"]].dropna(subset=[a, b])
+        if n_country_vars:
+            sub = sub.dropna(subset=["country"])
+        n_cities, n_countries = len(sub), sub["country"].nunique()
+        if n_country_vars == 2:
+            sub = sub.groupby("country", as_index=False)[[a, b]].mean()
+        rho = p = None
+        enough = n_cities >= MIN_CITIES_CORR if n_country_vars < 2 else len(sub) >= MIN_CITIES_CORR
+        if n_country_vars == 1:
+            enough = enough and n_countries >= MIN_CLUSTERS_FOR_CI
+        if enough and sub[a].nunique() > 1 and sub[b].nunique() > 1:
+            if n_country_vars == 1:
+                rho, p = _clustered_spearman(sub, a, b)
+            else:
+                res = stats.spearmanr(sub[a], sub[b])
+                rho, p = float(res.statistic), float(res.pvalue)
+        rows.append({"var_x": a, "var_y": b, "spearman_rho": rho, "p_value": p,
+                     "n_cities": n_cities, "n_countries": n_countries,
+                     "unit": "country" if n_country_vars == 2 else "city"})
+    out = pd.DataFrame(rows, columns=EMPTY_SCHEMAS["city_correlations.csv"][:5]
+                       + ["n_countries", "unit"])
+    family = out["var_x"].isin(pedx) | out["var_y"].isin(pedx)
+    out["q_value_bh"] = bh_fdr(out["p_value"].where(family))
+    out = out.reindex(columns=EMPTY_SCHEMAS["city_correlations.csv"])
+    return out
 
 
 def main():
@@ -204,8 +291,14 @@ def main():
 
     experimental = os.environ.get("PEDX_INCLUDE_EXPERIMENTAL") == "1"
     ped = _with_cluster(apply_metric_policy(pd.read_csv(f"{OUT}/all_pedestrian_info.csv", encoding="utf-8"), include_experimental=experimental))
+    vid = _with_cluster(apply_metric_policy(pd.read_csv(f"{OUT}/all_video_info.csv", encoding="utf-8"), include_experimental=experimental))
+    n_videos, n_cities, n_pedestrians = len(vid), vid["cluster"].nunique(), len(ped)
+    ped, vid = (f.copy() for f in drop_conflicting_videos(ped, vid))
     for col in RATE_METRICS:
         ped[col] = pd.to_numeric(ped[col], errors="coerce")
+    # -1 is the pipeline's code for "not observed" in these two columns.
+    for col in ["avg_vehicle_total", "avg_road_width"]:
+        ped[col] = pd.to_numeric(ped[col], errors="coerce").where(lambda s: s >= 0)
 
     # ========== 2. gender ==========
     rows = []
@@ -239,7 +332,7 @@ def main():
     clothing_groups = {
         "shirt": ["short_sleeved_shirt", "long_sleeved_shirt"],
         "outerwear": ["short_sleeved_outwear", "long_sleeved_outwear"],
-        "dress": ["short_sleeved_dress", "long_sleeved_dress"],
+        "dress": ["short_sleeved_dress", "long_sleeved_dress", "vest_dress", "sling_dress"],
         "vest": ["vest"],
         "sling": ["sling"],
         "shorts": ["shorts"],
@@ -303,19 +396,12 @@ def main():
     for xvar in ["avg_vehicle_total", "avg_road_width"]:
         row = {"index": xvar}
         for yvar in RATE_METRICS:
-            sub = ped[["cluster", xvar, yvar]].copy()
-            sub[xvar] = pd.to_numeric(sub[xvar], errors="coerce")
-            sub = sub.dropna()
+            sub = ped[["cluster", xvar, yvar]].dropna()
             n, k = len(sub), sub["cluster"].nunique()
             r = None
             if n >= 30 and k >= MIN_CLUSTERS and sub[xvar].std() > 0 and sub[yvar].std() > 0:
                 r = float(sub[xvar].corr(sub[yvar]))
-
-            def _corr(s, xvar=xvar, yvar=yvar):
-                if s[xvar].std() == 0 or s[yvar].std() == 0:
-                    return np.nan
-                return s[xvar].corr(s[yvar])
-            lo, hi = cluster_bootstrap_ci(sub, "cluster", _corr) if r is not None else (None, None)
+            lo, hi = cluster_corr_ci(sub, "cluster", xvar, yvar) if r is not None else (None, None)
             row.update({yvar: r, f"{yvar}_n": n, f"{yvar}_n_clusters": k,
                         f"{yvar}_ci_low": lo, f"{yvar}_ci_high": hi})
         rows.append(row)
@@ -347,6 +433,8 @@ def main():
         save_bar_chart_pdf(plot_df, "weather_daytime", ["run_red_light_prob", "risky_crossing_prob"],
                            f"{OUT}/weather_daytime_stats.pdf",
                            "Risky Crossing & Red Light Violation Rate by Weather & Daytime", "%")
+    else:
+        remove_stale(f"{OUT}/weather_daytime_stats.pdf")
 
     # ========== 11. continent (each city weighted equally) ==========
     rows = []
@@ -361,7 +449,6 @@ def main():
                        "Risky Crossing & Red Light Violation Rate by Continent (city-weighted)", "%")
 
     # ---------- video-level frame shared by sections 12-14 ----------
-    vid = _with_cluster(apply_metric_policy(pd.read_csv(f"{OUT}/all_video_info.csv", encoding="utf-8"), include_experimental=experimental))
     for col in ["measured_crossing_speed_mps", "measured_crossing_speed_n", "risky_crossing_ratio",
                 "risky_crossing_coverage", "run_red_light_ratio", "crosswalk_usage_ratio",
                 "crosswalk_prob", "traffic_light_prob", "crossing_time", "crossing_speed"]:
@@ -370,9 +457,6 @@ def main():
     # Measured crossing speed only where it rests on enough crossers.
     vid["measured_crossing_speed_gated"] = vid["measured_crossing_speed_mps"].where(
         vid["measured_crossing_speed_n"] >= MIN_SPEED_CROSSERS)
-    # Risky ratio only where enough crossings were determinable.
-    vid["risky_crossing_ratio_gated"] = vid["risky_crossing_ratio"].where(
-        vid["risky_crossing_coverage"] >= MIN_RISKY_COVERAGE)
 
     # ========== 12. continent crosswalk coefficient ==========
     # All videos count, zeros included: dropping zero-usage / zero-presence videos selected
@@ -411,7 +495,8 @@ def main():
     for cont, grp in vid.dropna(subset=["continent"]).groupby("continent"):
         row = {"continent": cont}
         row.update(city_weighted_row(grp, ["measured_crossing_speed_gated"], min_city_n=1,
-                                     names={"measured_crossing_speed_gated": "avg_crossing_speed"}))
+                                     names={"measured_crossing_speed_gated": "avg_crossing_speed"},
+                                     bounds=None))
         per_city = grp.groupby("cluster")[["crossing_time", "crossing_speed"]].first()
         row["avg_decision_time"] = per_city["crossing_time"].mean() if per_city["crossing_time"].notna().any() else None
         row["avg_decision_time_n_clusters"] = int(per_city["crossing_time"].notna().sum())
@@ -430,28 +515,18 @@ def main():
     # ========== 14. city-level correlations ==========
     socio = ["population_city", "population_country", "traffic_mortality", "literacy_rate",
              "avg_height", "med_age", "gini", "gmp"]
-    measured = ["measured_crossing_speed_gated", "risky_crossing_ratio_gated", "run_red_light_ratio"]
     detector = ["traffic_light_prob", "crosswalk_prob"]  # included to expose detector confounds
     imported = ["crossing_time", "crossing_speed"]
-    city = city_level(vid, measured + detector, city_col="cluster",
+    city = city_level(vid, ["measured_crossing_speed_gated"] + detector, city_col="cluster",
                       constant_cols=socio + imported)
+    city = city.join(pooled_city_rates(ped, vid), on="cluster")
+    city["country"] = city["cluster"].map(vid.dropna(subset=["country"]).groupby("cluster")["country"].first())
     labels = {"measured_crossing_speed_gated": "measured_crossing_speed",
-              "risky_crossing_ratio_gated": "risky_crossing_ratio",
               "crossing_time": "ext_crossing_time", "crossing_speed": "ext_crossing_speed"}
     city = city.rename(columns=labels)
-    var_list = [labels.get(v, v) for v in socio + measured + detector + imported if labels.get(v, v) in city.columns]
-
-    pairs = []
-    for a, b in itertools.combinations(var_list, 2):
-        sub = city[[a, b]].dropna()
-        n = len(sub)
-        rho = p = None
-        if n >= MIN_CITIES_CORR and sub[a].nunique() > 1 and sub[b].nunique() > 1:
-            res = stats.spearmanr(sub[a], sub[b])
-            rho, p = float(res.statistic), float(res.pvalue)
-        pairs.append({"var_x": a, "var_y": b, "spearman_rho": rho, "p_value": p, "n_cities": n})
-    corr_df = pd.DataFrame(pairs)
-    corr_df["q_value_bh"] = bh_fdr(corr_df["p_value"])
+    pedx = ["measured_crossing_speed", "risky_crossing_ratio", "run_red_light_ratio"] + detector
+    var_list = [v for v in socio + pedx + [labels[c] for c in imported] if v in city.columns]
+    corr_df = city_correlations(city, var_list, pedx)
     save_csv(corr_df, f"{OUT}/city_correlations.csv")
 
     rho_m = pd.DataFrame(np.nan, index=var_list, columns=var_list)
@@ -462,14 +537,17 @@ def main():
         star = "*" if pd.notna(r["q_value_bh"]) and r["q_value_bh"] < 0.05 else ""
         for a, b in [(r["var_x"], r["var_y"]), (r["var_y"], r["var_x"])]:
             rho_m.loc[a, b] = r["spearman_rho"]
-            annot.loc[a, b] = f"{r['spearman_rho']:.2f}{star}\nn={int(r['n_cities'])}"
+            n_units = r["n_countries"] if r["unit"] == "country" else r["n_cities"]
+            annot.loc[a, b] = f"{r['spearman_rho']:.2f}{star}\nn={int(n_units)}"
     for v in var_list:  # .values is read-only under pandas 3 copy-on-write
         rho_m.loc[v, v] = 1.0
     fig, ax = plt.subplots(figsize=(13, 11))
     sns.heatmap(rho_m.astype(float), annot=annot, fmt="", cmap="coolwarm", vmin=-1, vmax=1,
                 cbar=True, ax=ax, annot_kws={"fontsize": 6})
-    ax.set_title(f"City-level Spearman correlations (one row per city; blank: < {MIN_CITIES_CORR} cities)\n"
-                 "* = BH-FDR q < 0.05 across all pairs; ext_* = imported city constants, not PedX measurements")
+    ax.set_title(f"City-level Spearman correlations (blank: n < {MIN_CITIES_CORR}; "
+                 "two country covariates: one row per country)\n"
+                 "* = BH-FDR q < 0.05 across pairs with a PedX metric; "
+                 "ext_* = imported city constants, not PedX measurements")
     fig.tight_layout()
     with PdfPages(f"{OUT}/correlation_heatmap.pdf", metadata=PDF_METADATA) as pdf:
         pdf.savefig(fig)
@@ -482,9 +560,9 @@ def main():
         "generated_utc": utc_now(),
         "git_sha": sha,
         "git_dirty": dirty,
-        "n_videos": int(len(vid)),
-        "n_cities": int(vid["cluster"].nunique()),
-        "n_pedestrians": int(len(ped)),
+        "n_videos": int(n_videos),
+        "n_cities": int(n_cities),
+        "n_pedestrians": int(n_pedestrians),
         "analysis_scope": "experimental" if experimental else "validated",
         "validity_policy": "modules.quality.apply_metric_policy; unknown recording dates remain unknown",
         "min_n": MIN_N, "min_clusters": MIN_CLUSTERS,
@@ -502,4 +580,5 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(errors="backslashreplace")
     main()

@@ -3,11 +3,12 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path, PureWindowsPath
+import shutil
 import subprocess
 import sys
-import shutil
 import tempfile
+from contextlib import contextmanager
+from pathlib import Path, PureWindowsPath
 
 import pandas as pd
 
@@ -21,6 +22,40 @@ CORE_FILES = ("all_video_info.csv", "all_pedestrian_info.csv", "all_time_info.cs
 ANALYTICS_FILES = ("accident_road_condition_stats.csv", "age_stats.csv", "carried_items_stats.csv",
     "clothing_stats.csv", "continent_stats.csv", "crossing_stats.csv", "crosswalk_coeff.csv", "gender_stats.csv",
     "phone_stats.csv", "road_corr.csv", "time_stats.csv", "vehicle_stats.csv", "weather_daytime_stats.csv")
+
+
+EXIT_NOTHING_TO_PUBLISH = 3  # argparse already uses 2
+
+
+class NoCompletedVideos(ValueError):
+    """There is nothing to publish yet. This is not a failure of the build."""
+
+
+@contextmanager
+def shared_publication_issues(*modules):
+    """Let both aggregators reuse one hash check per folder. The final check stays separate."""
+    originals = [module.publication_issues for module in modules]
+    seen = {}
+
+    def cached(folder, **options):
+        key = (str(folder), tuple(sorted(options.items())))
+        if key not in seen:
+            seen[key] = originals[0](folder, **options)
+        return list(seen[key])
+
+    try:
+        for module in modules:
+            module.publication_issues = cached
+        yield
+    finally:
+        for module, original in zip(modules, originals):
+            module.publication_issues = original
+
+
+def newest_analysis(videos):
+    """Release timestamp derived from the data, so identical inputs give identical releases."""
+    times = pd.to_datetime(videos["analyzed_at"], utc=True, format="ISO8601", errors="coerce").dropna()
+    return times.max().isoformat() if len(times) else "1970-01-01T00:00:00+00:00"
 
 
 def portable_basename(value):
@@ -70,7 +105,7 @@ def validate_snapshot(directory, *, require_completed=True):
     frames = {name: pd.read_csv(Path(directory) / name, encoding="utf-8", dtype={"link": "str"}) for name in CORE_FILES}
     videos = frames[CORE_FILES[0]]
     if videos.empty:
-        raise ValueError("No completed videos available; retaining the previous published release")
+        raise NoCompletedVideos("No completed videos available; retaining the previous published release")
     if videos["link"].isna().any() or videos["link"].duplicated().any():
         raise ValueError("Video identities must be nonempty and unique")
     if require_completed and (videos["analysis_status"] != "complete").any():
@@ -123,11 +158,12 @@ def _build_release_snapshot(output, *, results_root=None, mapping_path="mapping.
     output.mkdir(parents=True, exist_ok=True)
     results, mapping = Path(results_root or RESULTS_ROOT).resolve(), Path(mapping_path).resolve()
     try:
-        import get_all_video_info
         import get_all_pede_info
+        import get_all_video_info
         import get_all_video_locations
-        for module in (get_all_video_info, get_all_pede_info, get_all_video_locations):
-            module.main(results_root=results, mapping_path=mapping, output_root=output)
+        with shared_publication_issues(get_all_video_info, get_all_pede_info):
+            for module in (get_all_video_info, get_all_pede_info, get_all_video_locations):
+                module.main(results_root=results, mapping_path=mapping, output_root=output)
         videos = pd.read_csv(output / CORE_FILES[0], dtype={"link": "str"})
         if not allow_legacy:
             videos = videos[videos["analysis_status"] == "complete"]
@@ -140,11 +176,11 @@ def _build_release_snapshot(output, *, results_root=None, mapping_path="mapping.
         optional = []
         env = dict(os.environ, PEDX_SUMMARY_ROOT=str(output),
                    PEDX_INCLUDE_EXPERIMENTAL="1" if include_experimental else "0",
-                   PYTHONDONTWRITEBYTECODE="1", MPLBACKEND="Agg")
+                   PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1", MPLBACKEND="Agg")
         root = Path(__file__).resolve().parents[1]
         if not skip_stats:
             subprocess.run([sys.executable, "-B", "statistics_with_pdf_save.py"], check=True, env=env, cwd=root)
-            result = subprocess.run([sys.executable, "-B", "statistics_inferential.py"], env=env, cwd=root)
+            result = subprocess.run([sys.executable, "-B", "statistics_inferential.py"], env=env, cwd=root, check=False)
             if result.returncode:
                 for name in ("inferential_associations.csv", "inferential_variance_partition.csv", "inferential_forest.pdf"):
                     (output / name).unlink(missing_ok=True)
@@ -180,6 +216,13 @@ def _build_release_snapshot(output, *, results_root=None, mapping_path="mapping.
                     "analysis_run_id": current["run_id"], "git_sha": current.get("git_sha"),
                     "started_at": current.get("started_at"), "finished_at": current.get("finished_at"),
                     "configuration": configuration, "model_assets": models})
+        created_at = newest_analysis(videos)
+        aggregation = output / "provenance.json"
+        if aggregation.is_file():
+            # The wall-clock time of a build is not part of the dataset.
+            record = json.loads(aggregation.read_text(encoding="utf-8"))
+            record["generated_utc"] = created_at
+            aggregation.write_text(json.dumps(record, indent=2), encoding="utf-8")
         atomic_json(output / "analysis_runs.json", {"schema_version": 1, "runs": source_runs})
         atomic_json(output / "metrics_registry.json", {"schema_version": 1, "scope": "global_comparison",
             "benchmark": "validation/results/JAAD_REPORT.md", "default_statuses": release_metric_validity(videos),
@@ -196,15 +239,15 @@ def _build_release_snapshot(output, *, results_root=None, mapping_path="mapping.
                 record = output_record(path) if path.suffix == ".csv" else {"sha256": file_hash(path), "rows": None, "columns": []}
                 artifacts.append({"path": path.name, **record})
         sha, dirty = git_state()
-        identity = hashlib.sha256(json.dumps({"artifacts": artifacts, "git_sha": sha,
-            "mapping_sha256": file_hash(mapping)}, sort_keys=True).encode()).hexdigest()[:24]
-        manifest = {"schema_version": 1, "dataset_release_id": identity, "created_at": utc_now(),
+        manifest = {"schema_version": 1, "created_at": created_at,
             "producer": {"git_sha": sha, "git_dirty": dirty, "mapping_sha256": file_hash(mapping)},
             "files": artifacts, "optional_artifacts": optional, "statistics_scope": "eligible",
             "statistics_population": population, "n_videos": len(videos),
             "n_pedestrians": len(frames[CORE_FILES[1]]),
             "n_eligible_videos": int(videos["eligible_for_comparison"].astype(str).str.lower().eq("true").sum()),
             "legacy_audit_only": allow_legacy}
+        # The publisher rejects a reused ID with a different manifest, so the ID covers all of it.
+        manifest["dataset_release_id"] = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()[:24]
         atomic_json(output / "release_manifest.json", manifest)
         return manifest
     except BaseException as error:
@@ -221,8 +264,14 @@ def main():
     parser.add_argument("--include-experimental", action="store_true")
     parser.add_argument("--allow-legacy-audit", action="store_true", help="Build an audit artifact; production publisher rejects it")
     args = parser.parse_args()
-    release = build_release(args.output, results_root=args.results_root, mapping_path=args.mapping,
-        skip_stats=args.skip_stats, include_experimental=args.include_experimental, allow_legacy=args.allow_legacy_audit)
+    for stream in (sys.stdout, sys.stderr):  # city names are not limited to the console code page
+        stream.reconfigure(encoding="utf-8", errors="replace")
+    try:
+        release = build_release(args.output, results_root=args.results_root, mapping_path=args.mapping,
+            skip_stats=args.skip_stats, include_experimental=args.include_experimental, allow_legacy=args.allow_legacy_audit)
+    except NoCompletedVideos as error:
+        print(error, file=sys.stderr)
+        sys.exit(EXIT_NOTHING_TO_PUBLISH)
     print(f"Release {release['dataset_release_id']} ready in {Path(args.output).resolve()}")
 
 

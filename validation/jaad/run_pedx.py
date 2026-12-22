@@ -51,7 +51,6 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import numpy as np
-import pandas as pd
 
 REPO = Path(__file__).resolve().parents[2]
 DEFAULT_RESULTS_ROOT = os.environ.get("PEDX_JAAD_RUNS", r"E:/PedX-validation-data/pedx_runs")
@@ -91,7 +90,7 @@ MODE_SRC = {
     "daytime": ["modules/daynight/daytime.py"],
     "light": ["modules/traffic_light/traffic_light.py"],
     "traffic_sign": ["modules/traffic_sign/traffic_sign.py"],
-    "crosswalk": ["modules/crosswalk/crosswalk.py"],
+    "crosswalk": ["modules/crosswalk/crosswalk_seg.py", "modules/scene_seg/scene_seg.py"],
     "sidewalk": ["modules/sidewalk/sidewalk_detect.py"],
     "cross_pede": ["modules/crossing_judge/crossing_5part.py"],
     "scale": ["modules/speed/scale_calibration.py"],
@@ -110,7 +109,7 @@ LOG_COLUMNS = ["clip", "mode", "status", "returncode", "seconds", "started_utc",
 
 
 def utc_now():
-    return _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return _dt.datetime.now(_dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 # ----------------------------------------------------------------------------- sampling
@@ -247,7 +246,7 @@ def mode_done(clip_dir, mode):
 def gpu_free_mb():
     try:
         r = subprocess.run(["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
-                           capture_output=True, text=True, timeout=20)
+                           capture_output=True, text=True, timeout=20, check=False)
         return min(int(x) for x in r.stdout.split())
     except Exception:
         return None
@@ -335,7 +334,7 @@ def run_clip(clip, video_path, modes, results_root, interval, logger, timeout_s,
         try:
             with open(log_path, "w", encoding="utf-8", errors="replace") as lf:
                 res = subprocess.run(cmd, cwd=str(REPO), env=env, stdout=lf,
-                                     stderr=subprocess.STDOUT, timeout=timeout_s)
+                                     stderr=subprocess.STDOUT, timeout=timeout_s, check=False)
             rc = res.returncode
             st = "ok" if rc == 0 and mode_done(clip_dir, mode) else "failed"
         except subprocess.TimeoutExpired:
@@ -433,4 +432,5 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(errors="backslashreplace")
     sys.exit(main())

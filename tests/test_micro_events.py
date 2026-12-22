@@ -12,8 +12,8 @@ Covers the spec's test strategy:
 """
 
 import os
-import sys
 import shutil
+import sys
 import tempfile
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -25,9 +25,9 @@ import pandas as pd
 
 from modules.insights.micro_events import (
     OUTPUT_COLUMNS,
-    segment_speed_states,
     detect_events,
     run_micro_events,
+    segment_speed_states,
 )
 
 FPS = 15.0
@@ -158,7 +158,9 @@ def run_end_to_end():
     # Track 4: pure STOP trace with +/-2 px foot jitter, never crosses
     t4 = build_track(4, [(12, 0.0)], noise_px=2.0, seed=42)
 
-    pd.concat([t1, t2, t3, t4]).to_csv(
+    # Static bystanders keep 3 tracks visible, which the camera-still gate needs.
+    extra = [build_track(i, [(17, 0.0)]) for i in (5, 6, 7)]
+    pd.concat([t1, t2, t3, t4, *extra]).to_csv(
         os.path.join(out_dir, "[B2]dense_tracks.csv"), index=False)
     pd.DataFrame(
         [(1, True, win1[0], win1[1], "cross"),
@@ -200,7 +202,7 @@ def run_end_to_end():
 def test_end_to_end_scenarios():
     res = run_end_to_end()
     assert list(res.columns) == OUTPUT_COLUMNS, res.columns.tolist()
-    assert set(res["track_id"]) == {1, 2, 3, 4}
+    assert set(res["track_id"]) >= {1, 2, 3, 4}
     r = {int(row["track_id"]): row for _, row in res.iterrows()}
 
     # Track 1: exactly one aborted start, nothing else

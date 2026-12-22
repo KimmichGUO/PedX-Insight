@@ -5,8 +5,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from modules.stats_utils import SEED, city_cluster_id
 import statistics_inferential as si
+from modules.stats_utils import SEED, city_cluster_id
 
 
 def test_stable_filming_city_ids_define_statistical_clusters():

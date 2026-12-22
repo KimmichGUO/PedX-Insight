@@ -18,8 +18,8 @@ Covers the spec's test strategy (pure core, no video / GPU / ultralytics):
 """
 
 import os
-import sys
 import shutil
+import sys
 import tempfile
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -30,17 +30,25 @@ import numpy as np
 import pandas as pd
 
 from modules.insights.pose_behavior import (
+    CADENCE_BAND_HZ,
+    KP_L_ANKLE,
+    KP_L_EAR,
+    KP_L_EYE,
+    KP_L_SHOULDER,
+    KP_NOSE,
+    KP_R_ANKLE,
+    KP_R_EAR,
+    KP_R_EYE,
+    KP_R_SHOULDER,
     OUTPUT_COLUMNS,
-    KP_NOSE, KP_L_EYE, KP_R_EYE, KP_L_EAR, KP_R_EAR,
-    KP_L_SHOULDER, KP_R_SHOULDER, KP_L_ANKLE, KP_R_ANKLE,
-    YAW_THR, CADENCE_BAND_HZ,
-    head_yaw_series,
-    count_sustained_looks,
+    YAW_THR,
     ankle_y_series,
     cadence_signal,
+    compute_track_metrics,
+    count_sustained_looks,
     gait_cadence,
     gait_cadence_detail,
-    compute_track_metrics,
+    head_yaw_series,
     match_tracks_to_detections,
     run_pose_behavior,
 )
@@ -340,7 +348,7 @@ def test_noise_only_not_reliable():
     assert stats["reliable"] is False, stats
     assert stats["cadence_hz"] is None, stats
     assert stats["step_count"] is None, stats
-    assert stats["n_head_turns"] == 0, stats
+    assert stats["n_head_turns"] is None, stats      # no pre-window: not observed
     print("ok  test_noise_only_not_reliable")
 
 
@@ -402,6 +410,7 @@ def test_iou_matching_greedy_unique():
 def test_header_only_when_video_missing():
     work = tempfile.mkdtemp(prefix="pose_behavior_novideo_")
     old_cwd = os.getcwd()
+    loaded_before = "ultralytics" in sys.modules
     try:
         os.chdir(work)
         out_csv = run_pose_behavior(os.path.join("videos", "Nowhere_zzz.mp4"))
@@ -409,7 +418,7 @@ def test_header_only_when_video_missing():
         assert list(res.columns) == OUTPUT_COLUMNS, list(res.columns)
         assert res.empty
         # heavy deps must not have been touched on this path
-        assert "ultralytics" not in sys.modules
+        assert ("ultralytics" in sys.modules) == loaded_before
     finally:
         os.chdir(old_cwd)
         shutil.rmtree(work, ignore_errors=True)

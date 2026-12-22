@@ -19,8 +19,8 @@ anchored to the [C3] crossing window:
   doubles the scale-noise sensitivity.
 
 Speed recomputation is intentionally IDENTICAL to [S1]pedestrian_speed
-(same rolling-median smoothing, ego-motion compensation from [B3], and scale
-priority: [S2] stripe ground-plane when quality=='good' and per-track height
+(same rolling-median smoothing, ego-motion compensation from [B3], camera-still
+gate, and scale priority: [S2] stripe ground-plane when quality=='good' and per-track height
 plausibility holds, else the per-track bbox-height prior).
 
 Inputs (all per-video CSVs, all optional -> graceful degradation):
@@ -33,21 +33,24 @@ source video has been deleted (timestamps come from the trajectory CSV itself,
 so [B0]video_meta.csv is not required).
 
 Output: analysis_results/<video>/[P11]micro_events.csv, one row per pedestrian
-track that has at least one valid speed step.
+track that has at least one valid speed step. ``crossed`` marks tracks with a [C3]
+crossing window; ``n_usable_steps`` counts the valid speed steps inside it.
 """
 
-import os
 import math
+import os
 
 import numpy as np
 import pandas as pd
 
-from modules.speed.speed_estimation import (
-    _rolling_median,
-    _resolve_assumed_height_m,
-    WAIT_SPEED_MPS,
-)
 from modules.paths import RESULTS_ROOT
+from modules.speed.speed_estimation import (
+    WAIT_SPEED_MPS,
+    _resolve_assumed_height_m,
+    _rolling_median,
+    _trajectory_fps,
+    ego_static_gate,
+)
 
 # --- segmentation thresholds -------------------------------------------------
 STOP_SPEED_MPS = WAIT_SPEED_MPS      # v <  0.3 m/s -> STOP   (strict <)
@@ -72,6 +75,7 @@ OUTPUT_COLUMNS = [
     "hesitation_score", "n_states", "reliable",
     # validation-join extras (not part of the core spec schema; adding is allowed)
     "c1_risk", "c6_total_vehicle_count",
+    "crossed", "n_usable_steps",
 ]
 
 
@@ -268,12 +272,14 @@ def detect_events(states, t, per_step, window_s=None, reliable=False,
 
 
 def compute_step_speeds(g, cam_at, stripe_a, stripe_b, assumed_height_m,
-                        smooth_window=3, max_step_speed_mps=MAX_STEP_SPEED_MPS):
+                        smooth_window=3, max_step_speed_mps=MAX_STEP_SPEED_MPS,
+                        static_at=None):
     """Per-step metric speeds for one sorted track dataframe.
 
     Replicates [S1]speed_estimation's loop exactly: ego-compensate before
     smoothing, stripe ground-plane scale when plausible for this track,
-    per-track bbox-height prior otherwise, and the same outlier guard.
+    per-track bbox-height prior otherwise, the camera-still gate ``static_at``
+    (ego_static_gate) and the same outlier guard.
     Returns (t_rows, per_step, diagnostics) where per_step[i] covers
     [t[i], t[i+1]] and is None for an invalid/outlier step.
     """
@@ -295,10 +301,15 @@ def compute_step_speeds(g, cam_at, stripe_a, stripe_b, assumed_height_m,
             use_stripe = False
 
     per_step, step_dts = [], []
+    n_moving = 0
     for i in range(len(g) - 1):
         dt = t[i + 1] - t[i]
         h_avg = 0.5 * (h_px[i] + h_px[i + 1])
         if dt <= 0 or h_avg <= 1:
+            per_step.append(None)
+            continue
+        if static_at is not None and not static_at(fr[i + 1]):
+            n_moving += 1
             per_step.append(None)
             continue
         if use_stripe:
@@ -320,6 +331,7 @@ def compute_step_speeds(g, cam_at, stripe_a, stripe_b, assumed_height_m,
     n_valid = sum(1 for v in per_step if v is not None)
     diag = {
         "n_valid_steps": n_valid,
+        "ego_static_frac": n_valid / (n_valid + n_moving) if n_valid + n_moving else 0.0,
         "median_dt": float(np.median(step_dts)) if step_dts else float("nan"),
         "median_h_px": float(np.median(h_px)),
         "height_cv": float(np.std(h_px) / np.mean(h_px)) if np.mean(h_px) > 0 else float("nan"),
@@ -332,6 +344,7 @@ def _internal_reliable(diag, min_samples=3):
     return bool(diag["median_dt"] == diag["median_dt"] and diag["median_dt"] <= 0.2
                 and diag["n_valid_steps"] >= min_samples
                 and diag["median_h_px"] >= 40
+                and diag.get("ego_static_frac", 1.0) >= 0.8
                 and diag["height_cv"] == diag["height_cv"] and diag["height_cv"] < 0.35)
 
 
@@ -467,6 +480,9 @@ def run_micro_events(video_path, trajectory_csv=None, mapping_csv="mapping.csv",
             except Exception:
                 continue
 
+    static_at = ego_static_gate(os.path.join(output_dir, "[B3]ego_motion.csv"), df,
+                                _trajectory_fps(df, output_dir))
+
     rows = []
     for track_id, g in df.groupby("track_id"):
         g = g.sort_values("timestamp").reset_index(drop=True)
@@ -474,7 +490,8 @@ def run_micro_events(video_path, trajectory_csv=None, mapping_csv="mapping.csv",
             continue
         t, per_step, diag = compute_step_speeds(
             g, cam_at, stripe_a, stripe_b, assumed_height_m,
-            smooth_window=smooth_window, max_step_speed_mps=max_step_speed_mps)
+            smooth_window=smooth_window, max_step_speed_mps=max_step_speed_mps,
+            static_at=static_at)
         if diag["n_valid_steps"] == 0:
             continue
 
@@ -489,6 +506,12 @@ def run_micro_events(video_path, trajectory_csv=None, mapping_csv="mapping.csv",
             if te > ts:
                 window_s = (ts, te)
 
+        n_usable = 0
+        if window_s is not None:
+            mid = 0.5 * (t[:-1] + t[1:])
+            n_usable = sum(1 for m, v in zip(mid, per_step)
+                           if v is not None and window_s[0] <= m <= window_s[1])
+
         reliable = s1_reliable.get(track_id, _internal_reliable(diag))
         states = segment_speed_states(t, per_step)
         stats = detect_events(states, t, per_step, window_s=window_s,
@@ -496,6 +519,8 @@ def run_micro_events(video_path, trajectory_csv=None, mapping_csv="mapping.csv",
         stats.update({
             "track_id": track_id,
             "reliable": reliable,
+            "crossed": win is not None,
+            "n_usable_steps": n_usable,
             "c1_risk": c1_risk.get(track_id),
             "c6_total_vehicle_count": c6_count.get(track_id),
         })

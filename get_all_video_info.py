@@ -1,14 +1,14 @@
-import os
 import re
-import pandas as pd
-import ast
+import sys
 from pathlib import Path
+
+import pandas as pd
+
 from modules.completeness import publication_issues
 from modules.mapping_utils import clean_mapping, find_city_in_mapping
-from modules.provenance import summarize as summarize_provenance
 from modules.paths import RESULTS_ROOT, SUMMARY_ROOT
-from modules.quality import METADATA_COLUMNS, video_metadata, analysis_time_record
-
+from modules.provenance import summarize as summarize_provenance
+from modules.quality import METADATA_COLUMNS, analysis_time_record, video_metadata
 
 
 def parse_video_info_csv(file_path):
@@ -34,8 +34,8 @@ def get_top_vehicles(file_path):
     try:
         df = pd.read_csv(file_path)
 
-        # Filter out "Total" row (case insensitive)
-        df_filtered = df[df['Vehicle_Type'].str.lower() != 'total']
+        # Filter out the "Total" row (case insensitive) and types that were never counted
+        df_filtered = df[(df['Vehicle_Type'].str.lower() != 'total') & (df['Count'] > 0)]
 
         # Sort by count descending
         df_sorted = df_filtered.sort_values('Count', ascending=False)
@@ -50,6 +50,23 @@ def get_top_vehicles(file_path):
     except Exception as e:
         print(f"Error reading {file_path}: {e}")
         return None, None, None
+
+
+def imported_value(table, column, city_info, mapping_df):
+    """City constant from an external table, or None.
+
+    "City, State" is matched first. The bare city name in the table means the one mapping row
+    with that name and no state, so "London" is London, UK. An unresolved city gets None.
+    """
+    if table is None or city_info is None:
+        return None
+    city, state = city_info['city'], city_info.get('state')
+    has_state = pd.notna(state) and str(state).strip() != ''
+    match = table[table['city'] == f"{city}, {state}"] if has_state else table.iloc[0:0]
+    stateless = (mapping_df['city'] == city) & mapping_df.reindex(columns=['state'])['state'].isna()
+    if match.empty and not has_state and stateless.sum() == 1:
+        match = table[table['city'] == city]
+    return None if match.empty else match.iloc[0][column]
 
 
 def main(results_root=None, mapping_path=None, output_root=None):
@@ -106,7 +123,7 @@ def main(results_root=None, mapping_path=None, output_root=None):
         # risky_crossing_ratio is evidence-positive and MUST be read with its coverage;
         # unsignalled_crossing_ratio is the pre-2026-09 construct, kept for continuity.
         'risky_crossing_ratio', 'risky_crossing_coverage', 'unsignalled_crossing_ratio',
-        'run_red_light_ratio', 'crosswalk_usage_ratio',
+        'run_red_light_ratio', 'run_red_light_coverage', 'crosswalk_usage_ratio',
         'traffic_signs_ratio', 'total_vehicles', 'top3_vehicles', 'main_weather',
         'sidewalk_prob', 'crosswalk_prob', 'traffic_light_prob', 'avg_road_width',
         'Crack_prob', 'Potholes_prob', 'police_car_prob', 'Arrow Board_prob',
@@ -116,9 +133,9 @@ def main(results_root=None, mapping_path=None, output_root=None):
         'vehicle_median_speed_mps', 'vehicle_p85_speed_mps',
         'mean_headway_s', 'platoon_frac', 'vehicle_flow_per_min',
         'anticipatory_start_frac', 'mean_red_exposure_s',
-        'hesitation_rate', 'aborted_start_rate', 'evasive_event_count',
+        'hesitation_rate', 'hesitation_n', 'aborted_start_rate', 'evasive_event_count',
         'n_social_groups', 'grouped_pedestrians',
-        'look_before_cross_frac', 'looked_both_ways_frac', 'median_cadence_hz', 'cadence_n'
+        'look_before_cross_frac', 'look_before_cross_n', 'looked_both_ways_frac', 'median_cadence_hz', 'cadence_n'
     ]
 
     mapping_columns = [
@@ -133,7 +150,7 @@ def main(results_root=None, mapping_path=None, output_root=None):
     # visible rather than silently absent from the dataset.
     incomplete_videos = []
 
-    for folder_path in final_results_path.iterdir():
+    for folder_path in sorted(final_results_path.iterdir()):
         if not folder_path.is_dir():
             continue
 
@@ -183,7 +200,6 @@ def main(results_root=None, mapping_path=None, output_root=None):
 
         # Per-video analysis wall time, written by run.py as [A3]analysis_time.csv.
         # Aggregated below into summary_data/all_time_info.csv keyed by link.
-        analysis_time_path = folder_path / '[A3]analysis_time.csv'
         analysis_timing = analysis_time_record(folder_path)
         if analysis_timing:
             time_info_rows.append({'link': link, 'video_name': folder_name,
@@ -205,17 +221,8 @@ def main(results_root=None, mapping_path=None, output_root=None):
 
             city = city_info['city']  # canonical name (NewYork -> New York)
 
-        crossing_time = None
-        if crossing_time_df is not None:
-            time_match = crossing_time_df[crossing_time_df['city'] == city]
-            if len(time_match) > 0:
-                crossing_time = time_match.iloc[0]['time']
-
-        crossing_speed = None
-        if crossing_speed_df is not None:
-            speed_match = crossing_speed_df[crossing_speed_df['city'] == city]
-            if len(speed_match) > 0:
-                crossing_speed = speed_match.iloc[0]['speed']
+        crossing_time = imported_value(crossing_time_df, 'time', city_info, mapping_df)
+        crossing_speed = imported_value(crossing_speed_df, 'speed', city_info, mapping_df)
 
         row_data = {'city': city, 'link': link}
 
@@ -321,4 +328,5 @@ def main(results_root=None, mapping_path=None, output_root=None):
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(errors="backslashreplace")
     main()

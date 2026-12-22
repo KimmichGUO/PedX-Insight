@@ -1,22 +1,44 @@
 import os
-import bisect
+
 import pandas as pd
-import numpy as np
+
+from modules.light_state import light_samples, observed_segments, overlap
 from modules.paths import RESULTS_ROOT
 
+OUTPUT_COLUMNS = [
+    "track_id", "start_frame", "end_frame", "ran_red_light",
+    "red_start_frame", "red_end_frame", "n_light_readings", "light_coverage",
+]
 
-def load_traffic_light_status(traffic_light_csv_path):
-    df = pd.read_csv(traffic_light_csv_path)
-    light_dict = {}
-    for _, row in df.iterrows():
-        try:
-            frame_id = int(row["frame_id"])
-        except (ValueError, TypeError):
-            continue
-        color = str(row["main_light_color"]).strip().lower()
-        if color in ["red", "green", "yellow"]:
-            light_dict[frame_id] = color
-    return light_dict
+
+def judge_window(samples, segments, start_frame, end_frame):
+    """Judge one [C3] window (1-based frames) against [E2] samples (0-based frames).
+
+    `ran_red_light` means the vehicle light was green during the crossing. It is True when
+    green covers at least half the window and at least 2 real readings fall inside or cover
+    it, False when green cannot reach half even if every unobserved part was green, and NA
+    otherwise. Returns (ran, red_start_frame, red_end_frame, n_readings, coverage).
+    """
+    start, end = start_frame - 1, end_frame - 1
+    span = end - start
+    if span <= 0:
+        return pd.NA, pd.NA, pd.NA, 0, None
+    ends = [frame for frame, _ in samples[1:]] + [segments[-1][1] if segments else 0]
+    readings = [(frame, color) for (frame, color), nxt in zip(samples, ends)
+                if color is not None and frame <= end and nxt > start]
+    observed = overlap(segments, start, end)
+    green = overlap(segments, start, end, "green")
+    ran = pd.NA
+    if len(readings) >= 2 and green >= 0.5 * span:
+        ran = True
+    elif green + span - observed < 0.5 * span:
+        ran = False
+    red_start = red_end = pd.NA
+    if ran is True:
+        greens = [max(start, frame) + 1 for frame, color in readings
+                  if color == "green" and frame < end]
+        red_start, red_end = min(greens), max(greens)
+    return ran, red_start, red_end, len(readings), round(observed / span, 3)
 
 
 def determine_red_light_violation(
@@ -34,102 +56,37 @@ def determine_red_light_violation(
     if output_csv_path is None:
         output_csv_path = os.path.join(RESULTS_ROOT, video_name, "[C5]red_light_runner.csv")
 
-    columns = [
-        "track_id",
-        "start_frame",
-        "end_frame",
-        "ran_red_light",
-        "red_start_frame",
-        "red_end_frame"
-    ]
-
     # Missing-input guard: no crossing_judge input -> valid header-only output.
     if not os.path.exists(crossing_csv_path):
-        pd.DataFrame(columns=columns).to_csv(output_csv_path, index=False)
+        pd.DataFrame(columns=OUTPUT_COLUMNS).to_csv(output_csv_path, index=False)
         print(f"Red light violation detection results saved to {output_csv_path}")
         return
 
     crossing_df = pd.read_csv(crossing_csv_path)
 
-    # Missing-input guard: no traffic-light readings -> treat the light as
-    # unknown (flag nothing) instead of raising.
+    # No [E2] file -> the light is unknown for every crossing.
+    light_df = None
     if traffic_light_csv_path and os.path.exists(traffic_light_csv_path):
-        traffic_light_dict = load_traffic_light_status(traffic_light_csv_path)
-    else:
-        traffic_light_dict = {}
-
-    # FIX (#15): the raw [E2] samples are sparse and riddled with "None" gaps, so
-    # the old code over-triggered ran_red_light on a single lucky green sample and
-    # disagreed with risky_crossing. Instead, build a time-ordered, FORWARD-FILLED
-    # light state: sort the frames that carry a real color and bisect to the last
-    # known color at/just before any pedestrian frame. Then flag ran_red_light only
-    # when green is SUSTAINED across the pedestrian's on-road window (green covers a
-    # majority of the [C3] started_frame..ended_frame span, backed by >= 2 real
-    # readings), never on a single isolated sample.
-    sorted_light_frames = sorted(traffic_light_dict.keys())
-
-    def light_color_at(frame):
-        # Forward-fill: last known real color at or before `frame` (None if none exists yet).
-        idx = bisect.bisect_right(sorted_light_frames, frame) - 1
-        if idx < 0:
-            return None
-        return traffic_light_dict[sorted_light_frames[idx]]
+        light_df = pd.read_csv(traffic_light_csv_path)
+    samples = light_samples(light_df)
+    segments = observed_segments(samples)
 
     result_list = []
-
     for _, row in crossing_df.iterrows():
-        tid = int(row["track_id"])
-        crossed = bool(row["crossed"])
-
-        if not crossed:
+        if pd.isna(row["crossed"]) or not bool(row["crossed"]):
             continue
-
-        start_frame = int(row["started_frame"])
-        end_frame = int(row["ended_frame"])
-
-        # Piecewise-constant boundaries of the forward-filled state across the
-        # on-road window: window start, every light sample strictly inside it, then
-        # window end. The forward-filled color is constant on each [a, b) segment.
-        boundaries = [start_frame]
-        lo = bisect.bisect_right(sorted_light_frames, start_frame)
-        hi = bisect.bisect_right(sorted_light_frames, end_frame)
-        boundaries.extend(sorted_light_frames[lo:hi])
-        boundaries.append(end_frame)
-
-        window_span = max(end_frame - start_frame, 1)
-        green_span = 0
-        green_eval_frames = []
-        known_points = 0
-        for i in range(len(boundaries) - 1):
-            a = boundaries[i]
-            b = boundaries[i + 1]
-            color = light_color_at(a)
-            if color is not None:
-                known_points += 1
-            if color == "green" and b > a:
-                green_span += (b - a)
-                green_eval_frames.append(a)
-
-        # Sustained green over at least half the on-road window, backed by more than
-        # one real reading -> ran red light. Kills the old single-sample false positive.
-        ran_red_light = (known_points >= 2) and (green_span / window_span >= 0.5)
-
-        if ran_red_light and green_eval_frames:
-            red_start = min(green_eval_frames)
-            red_end = max(green_eval_frames)
+        start_frame, end_frame = row["started_frame"], row["ended_frame"]
+        if pd.notna(start_frame) and pd.notna(end_frame):
+            start_frame, end_frame = int(start_frame), int(end_frame)
+            judged = judge_window(samples, segments, start_frame, end_frame)
         else:
-            red_start = None
-            red_end = None
+            judged = (pd.NA, pd.NA, pd.NA, 0, None)
+        result_list.append(dict(zip(OUTPUT_COLUMNS, (int(row["track_id"]), start_frame,
+                                                     end_frame, *judged))))
 
-        result_list.append({
-            "track_id": tid,
-            "start_frame": start_frame,
-            "end_frame": end_frame,
-            "ran_red_light": ran_red_light,
-            "red_start_frame": red_start if red_start is not None else np.nan,
-            "red_end_frame": red_end if red_end is not None else np.nan
-        })
-
-    result_df = pd.DataFrame(result_list, columns=columns)
+    result_df = pd.DataFrame(result_list, columns=OUTPUT_COLUMNS)
+    for column in ("start_frame", "end_frame", "red_start_frame", "red_end_frame"):
+        result_df[column] = result_df[column].astype("Int64")
+    result_df["ran_red_light"] = result_df["ran_red_light"].astype("boolean")
     result_df.to_csv(output_csv_path, index=False)
     print(f"Red light violation detection results saved to {output_csv_path}")

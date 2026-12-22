@@ -1,9 +1,13 @@
+import math
 import os
+
 import cv2
 import pandas as pd
-import math
-from ultralytics import YOLO
 import torch
+from ultralytics import YOLO
+
+from modules.detection import NMS
+from modules.frames import SampledFrames, frame_rate
 from modules.paths import RESULTS_ROOT
 
 CLASS_NAMES = {0: 'police_car', 1: 'Arrow Board', 2: 'cones', 3: 'accident'}
@@ -31,28 +35,20 @@ def run_accident_scene_detection(
         cap.release()
         return
 
-    fps = cap.get(cv2.CAP_PROP_FPS)
-    if fps <= 0:
-        fps = 30.0
+    fps = frame_rate(cap)
     analyze_every_n_frames = max(1, math.ceil(fps * analyze_interval_sec))
 
     print(f"Video FPS: {fps:.2f}, analyzing every {analyze_every_n_frames} frames (~{analyze_interval_sec}s)")
 
     results_list = []
-    frame_id = -1
 
-    while cap.isOpened():
-        ret, frame = cap.read()
-        if not ret:
-            break
-        frame_id += 1
-
-        if frame_id % analyze_every_n_frames != 0:
+    for frame_id, frame in SampledFrames(cap, analyze_every_n_frames):
+        if frame is None:
             continue
 
-        result = model(frame, imgsz=640, conf=conf, verbose=False)[0]
+        result = model(frame, imgsz=640, conf=conf, verbose=False, **NMS)[0]
 
-        detected_classes = {name: 0 for name in CLASS_NAMES.values()}
+        detected_classes = dict.fromkeys(CLASS_NAMES.values(), 0)
 
         if result.boxes is not None and result.boxes.data.size(0) > 0:
             for box in result.boxes:

@@ -16,7 +16,7 @@ import pandas as pd
 # Make the repo root importable no matter where the test is launched from.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from modules.insights.headway_stats import (  # noqa: E402
+from modules.insights.headway_stats import (
     OUTPUT_COLUMNS,
     headway_stats,
     run_headway_stats,
@@ -48,7 +48,7 @@ def _row(rows, direction, lane_half):
 def test_deterministic_arrivals():
     """Arrivals every 3 s: mean 3, cv 0, no platooning, lambda undefined (NaN)."""
     df = _events([3.0 * i for i in range(11)])  # 11 events -> 10 gaps of 3 s
-    rows = headway_stats(df)
+    rows = headway_stats(df, duration_s=33.0)
     r = _row(rows, 1, "all")
     assert r["n_events"] == 11
     assert r["n_gaps"] == 10

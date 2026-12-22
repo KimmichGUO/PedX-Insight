@@ -8,15 +8,18 @@ index. Kept only so the benchmark's counterfactual probe (validation/jaad/probes
 history of what produced the pre-2026-10 `crosswalk_*` columns stay reproducible.
 See validation/results/JAAD_REPORT.md.
 """
+import math
 import os
+
 import cv2
 import pandas as pd
-from ultralytics import YOLO
-import math
 import torch
-from modules.paths import RESULTS_ROOT
+from ultralytics import YOLO
+
 # Shared size gates live next to the replacement (single source of truth).
-from modules.crosswalk.crosswalk_seg import MIN_CROSSWALK_BOX_W_PX, MIN_CROSSWALK_BOX_H_PX  # noqa: F401
+from modules.crosswalk.crosswalk_seg import MIN_CROSSWALK_BOX_H_PX, MIN_CROSSWALK_BOX_W_PX
+from modules.detection import NMS
+from modules.paths import RESULTS_ROOT
 
 
 # FIX #18: default confidence raised from 0.1 to 0.35 so weak/false crosswalk
@@ -73,7 +76,7 @@ def run_crosswalk_detection(video_path, analyze_interval_sec=1.0, output_csv_pat
                 sample_boxes.append([])
                 continue
 
-            result = model(frame, imgsz=640, conf=conf, verbose=False)[0]
+            result = model(frame, imgsz=640, conf=conf, verbose=False, **NMS)[0]
             detected = False
             crosswalk_boxes = []
 

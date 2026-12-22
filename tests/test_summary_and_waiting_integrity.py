@@ -1,12 +1,12 @@
 """Synthetic regression tests for quality gates, empty contracts, and observation gaps."""
-from pathlib import Path
 import sys
+from pathlib import Path
 
 import pandas as pd
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from modules.summary import video_info, pede_info
+from modules.summary import pede_info, video_info
 from modules.waiting_time_pede import waiting_time_pede as waiting
 
 
@@ -23,7 +23,7 @@ def test_rollup_never_falls_back_to_unreliable_or_unknown_rows(tmp_path, flags):
 def test_rollup_uses_only_explicitly_reliable_rows(tmp_path):
     pd.DataFrame({"median_speed_mps": [3, 60], "reliable": [True, False]}).to_csv(tmp_path / "[V8]vehicle_speed.csv", index=False)
     pd.DataFrame({"looked_left": [True, False], "looked_right": [False, True],
-                  "cadence_hz": [2, 2.4], "reliable": [True, False]}).to_csv(tmp_path / "[P12]pose_behavior.csv", index=False)
+                  "n_pre_frames": 40, "cadence_hz": [2, 2.4], "reliable": [True, False]}).to_csv(tmp_path / "[P12]pose_behavior.csv", index=False)
     result = video_info._insight_rollup(str(tmp_path))
     assert result["vehicle_median_speed_mps"] == 3
     assert result["looked_both_ways_frac"] == 0

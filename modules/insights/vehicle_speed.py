@@ -93,6 +93,7 @@ import os
 import numpy as np
 import pandas as pd
 
+from modules.paths import RESULTS_ROOT
 from modules.speed.speed_estimation import (
     ASSUMED_LANE_WIDTH_M,
     EGO_SMOOTH_SAMPLES,
@@ -103,7 +104,6 @@ from modules.speed.speed_estimation import (
     _rolling_median,
     estimate_ego_expansion,
 )
-from modules.paths import RESULTS_ROOT
 
 CAR_LENGTH_M = 4.5
 LENGTH_PRIOR_TYPES = {"car", "taxi"}
@@ -294,7 +294,7 @@ def _load_crosswalk_boxes(e7_csv, pad_frac=CROSSWALK_PAD_FRAC):
         return []
     seen = set()
     boxes = []
-    for raw in d["crosswalk_boxes"].dropna():
+    for raw in d["crosswalk_boxes"].dropna().unique():
         try:
             parsed = ast.literal_eval(raw) if isinstance(raw, str) else raw
         except (ValueError, SyntaxError):
@@ -316,11 +316,11 @@ def _load_crosswalk_boxes(e7_csv, pad_frac=CROSSWALK_PAD_FRAC):
     return boxes
 
 
-def _point_in_boxes(x, y, boxes):
-    for bx1, by1, bx2, by2 in boxes:
-        if bx1 <= x <= bx2 and by1 <= y <= by2:
-            return True
-    return False
+def _in_any_box(points, boxes):
+    """For each (x, y) point: True when it lies in any [x1, y1, x2, y2] box."""
+    p = np.asarray(points, dtype=float).reshape(-1, 1, 2)
+    b = np.asarray(boxes, dtype=float).reshape(-1, 4)
+    return ((b[:, :2] <= p) & (p <= b[:, 2:])).all(axis=2).any(axis=1)
 
 
 def _majority_vtype(g):
@@ -339,7 +339,7 @@ def _ego_static_series(ego_df, ped_df, max_step_px, max_expansion):
     where the camera was still over the interval starting at that frame.
 
     TWO conditions, because the two camera motions corrupt a step by different
-    routes (identical reasoning to [S1].step_is_ego_static):
+    routes (the same reasoning as [S1]'s ego_static_gate):
       * step_px   -> pan / lateral translation, visible to [B3]
       * expansion -> forward drive, radial flow, invisible to [B3]'s median
     Neither looks at the cumulative cam_x/cam_y, so neither grows with video length.
@@ -434,6 +434,7 @@ def compute_vehicle_speeds(veh_df, ego_df=None, stripe_ab=None, lane_scale_px_pe
         return float(np.max(np.hypot(xs - xs[0], ys - ys[0])))
 
     rows = []
+    box_array = np.asarray(crosswalk_boxes or [], dtype=float).reshape(-1, 4)
     for track_id, g in veh_df.groupby("track_id"):
         g = g.sort_values("timestamp").reset_index(drop=True)
         if len(g) < 2:
@@ -512,8 +513,8 @@ def compute_vehicle_speeds(veh_df, ego_df=None, stripe_ab=None, lane_scale_px_pe
                 scale_source = "none"
 
         # --- per-step speeds -------------------------------------------------------
-        step_static = static_flags(fr[:-1]) if len(fr) > 1 else np.zeros(0, dtype=bool)
-        speeds, cw_speeds, mb_speeds, used_scales = [], [], [], []
+        step_static = static_flags(fr[1:]) if len(fr) > 1 else np.zeros(0, dtype=bool)
+        speeds, midpoints, used_scales = [], [], []
         n_considered = 0
         if scale_source != "none":
             for i in range(len(g) - 1):
@@ -540,14 +541,13 @@ def compute_vehicle_speeds(veh_df, ego_df=None, stripe_ab=None, lane_scale_px_pe
                     continue
                 speeds.append(v)
                 used_scales.append(scale)
-                mx = 0.5 * (x_img[i] + x_img[i + 1])
-                my = 0.5 * (y_img[i] + y_img[i + 1])
-                if crosswalk_boxes and _point_in_boxes(mx, my, crosswalk_boxes):
-                    cw_speeds.append(v)
-                else:
-                    mb_speeds.append(v)
+                midpoints.append((0.5 * (x_img[i] + x_img[i + 1]),
+                                  0.5 * (y_img[i] + y_img[i + 1])))
 
         n_steps = len(speeds)
+        at_crosswalk = _in_any_box(midpoints, box_array)
+        cw_speeds = [v for v, inside in zip(speeds, at_crosswalk) if inside]
+        mb_speeds = [v for v, inside in zip(speeds, at_crosswalk) if not inside]
         ego_static_frac = (n_steps / n_considered) if n_considered else 0.0
         pan_px = local_pan(fr[0], fr[-1])
         pan_ok = pan_px <= pan_limit_px
@@ -685,7 +685,7 @@ def run_vehicle_speed(video_path, vehicle_tracks_csv=None, output_csv=None,
     run_med = rel["running_speed_mps"].median() if len(rel) else float("nan")
     ratio = out["scale_cross_check_ratio"].median() if not out.empty else float("nan")
     print(f"[vehicle_speed] {len(out)} vehicle tracks ({n_rel} reliable), "
-          f"scale sources={srcs}, ped_plane={'%.4f*y%+.1f' % (ped_a, ped_b) if ped_plane_ab else 'n/a'} "
+          f"scale sources={srcs}, ped_plane={f'{ped_a:.4f}*y{ped_b:+.1f}' if ped_plane_ab else 'n/a'} "
           f"from {n_ped_tracks} tracks in {ped_src or 'n/a'} ({height_source}, "
           f"{assumed_height_m:.2f} m), lane/ped scale ratio={ratio:.2f}, "
           f"crosswalk_boxes={len(crosswalk_boxes)}, reliable median={med:.2f} m/s "

@@ -1,10 +1,15 @@
+import math
 import os
+
 import cv2
 import pandas as pd
-from ultralytics import YOLO
-import math
 import torch
+from ultralytics import YOLO
+
+from modules.detection import NMS
+from modules.frames import SampledFrames, frame_rate
 from modules.paths import RESULTS_ROOT
+
 
 def run_traffic_sign(video_path, analyze_interval_sec=1.0, output_csv_path=None, conf=0.25):
     video_name = os.path.splitext(os.path.basename(video_path))[0]
@@ -29,23 +34,16 @@ def run_traffic_sign(video_path, analyze_interval_sec=1.0, output_csv_path=None,
         cap.release()
         return
 
-    fps = cap.get(cv2.CAP_PROP_FPS)
-    fps = math.ceil(fps) if fps > 0 else 30
+    fps = math.ceil(frame_rate(cap))
     analyze_every_n_frames = max(1, int(fps * analyze_interval_sec))
 
     results_list = []
-    frame_id = -1
 
-    while cap.isOpened():
-        ret, frame = cap.read()
-        if not ret:
-            break
-        frame_id += 1
-
-        if frame_id % analyze_every_n_frames != 0:
+    for frame_id, frame in SampledFrames(cap, analyze_every_n_frames):
+        if frame is None:
             continue
 
-        result_asia = model_asia(frame, imgsz=640, conf=conf, verbose=False)[0]
+        result_asia = model_asia(frame, imgsz=640, conf=conf, verbose=False, **NMS)[0]
         detected_asia = 0
         class_str_asia = ""
         if result_asia.boxes is not None and result_asia.boxes.data.size(0) > 0:
@@ -55,7 +53,7 @@ def run_traffic_sign(video_path, analyze_interval_sec=1.0, output_csv_path=None,
                 label = model_asia.names[cls_id]
                 class_str_asia += label + ";"
 
-        result_new = model_new(frame, imgsz=640, conf=conf, verbose=False)[0]
+        result_new = model_new(frame, imgsz=640, conf=conf, verbose=False, **NMS)[0]
         detected_new = 0
         class_str_new = ""
         if result_new.boxes is not None and result_new.boxes.data.size(0) > 0:

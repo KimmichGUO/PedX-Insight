@@ -2,17 +2,18 @@
 import csv
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from get_all_video_locations import bind_localization_to_analysis
+from get_all_video_locations import main as aggregate_locations
 from modules.localization import localize
-from modules.pipeline import atomic_json, file_hash, MANIFEST_NAME
-from get_all_video_locations import bind_localization_to_analysis, main as aggregate_locations
+from modules.pipeline import MANIFEST_NAME, atomic_json, file_hash
 
 
 @pytest.fixture
@@ -203,7 +204,7 @@ def test_rapid_retry_cannot_rebind_previous_tool_result_to_changed_clip(setup_lo
     previous = out.read_bytes()
     video.write_bytes(b'different clip using the same video name')
 
-    with pytest.raises(RuntimeError, match='no fresh result.json'):
+    with pytest.raises(RuntimeError, match=r'no fresh result\.json'):
         localize.run_localization(str(video), city='City, Country')
 
     assert output_directories[0] != output_directories[1]

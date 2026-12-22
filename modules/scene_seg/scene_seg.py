@@ -172,6 +172,7 @@ def _load_model(model_id, device):
 def _record_scene_assets(model, model_id, output_path, device, short_side):
     """Resolve local snapshot files without another hub request."""
     from pathlib import Path
+
     from modules.provenance import record_model_reference
     revision = getattr(model.config, "_commit_hash", None)
     if not revision:

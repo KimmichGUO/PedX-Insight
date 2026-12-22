@@ -15,7 +15,8 @@ computes:
   this assumes a roughly camera-facing pedestrian, which is the typical
   street-cam crossing geometry).  Sustained (>= 0.3 s) looks toward
   image-left / image-right are counted -> ``looked_left``, ``looked_right``,
-  ``n_head_turns`` (total sustained looks, left + right).  "Left"/"right"
+  ``n_head_turns`` (total sustained looks, left + right). All three are empty when fewer than
+  MIN_PRE_FRAMES frames with a head yaw (``n_pre_frames``) precede the start.  "Left"/"right"
   are IMAGE-space directions, not egocentric.
 * gait cadence (crossing window): FFT of the ankle-y series, linearly
   detrended and Hann-windowed, evaluated on the ~15 Hz pose sampling grid.
@@ -69,11 +70,13 @@ The metric core is PURE (keypoint/conf arrays in -> metrics out): see
 ultralytics import (heavy imports are lazy, inside the video branch).
 """
 
-import os
 import math
+import os
 
 import numpy as np
 import pandas as pd
+
+from modules.detection import NMS
 from modules.paths import RESULTS_ROOT
 
 # --- COCO-17 keypoint indices --------------------------------------------------
@@ -121,6 +124,7 @@ RELIABLE_MIN_BBOX_H = 80.0
 # --- video sampling / matching --------------------------------------------------
 TARGET_HZ = 15.0
 PRE_WINDOW_S = 5.0             # head-scanning lookback before the crossing start
+MIN_PRE_FRAMES = math.ceil(TARGET_HZ * 1.0)  # one second of head yaw
 POST_WINDOW_S = 5.0            # extra tail after the crossing end (context)
 IOU_MATCH_THR = 0.3
 DET_CONF = 0.25
@@ -128,7 +132,7 @@ POSE_MODEL = "yolo11x-pose.pt"     # ultralytics auto-downloads on first use
 
 OUTPUT_COLUMNS = [
     "track_id", "n_pose_frames", "looked_left", "looked_right", "n_head_turns",
-    "cadence_hz", "step_count", "median_kp_conf", "reliable",
+    "cadence_hz", "step_count", "median_kp_conf", "reliable", "n_pre_frames",
 ]
 
 
@@ -316,7 +320,7 @@ def gait_cadence_detail(t, ankle_y, min_frames=MIN_CADENCE_FRAMES,
     # DC and the lowest bins carry residual-trend leakage; never eligible.
     lo_f = max(float(search_band_hz[0]), (int(edge_bins) + 1) * df)
     hi_f = min(float(search_band_hz[1]), float(F[-1]))
-    sb = np.where((F >= lo_f) & (F <= hi_f))[0]
+    sb = np.where((lo_f <= F) & (hi_f >= F))[0]
     if len(sb) < 3:
         return nan, None, "insufficient_resolution"
     band_energy = float(P[sb].sum())
@@ -421,11 +425,14 @@ def compute_track_metrics(t, kps, confs, bbox_heights, window_s,
         and n > 0 and float(np.median(bh)) >= RELIABLE_MIN_BBOX_H
     )
 
-    n_left = n_right = 0
+    n_left = n_right = n_pre = 0
     pre = (t >= ts - pre_window_s) & (t < ts)
     if pre.any():
         yaw = head_yaw_series(kps[pre], confs[pre], kp_conf_min=kp_conf_min)
         n_left, n_right = count_sustained_looks(t[pre], yaw)
+        n_pre = int(np.isfinite(yaw).sum())
+    # Too little observation before the start says nothing about looking.
+    observed = n_pre >= MIN_PRE_FRAMES
 
     cadence, step_count = float("nan"), None
     cross = (t >= ts) & (t <= te)
@@ -435,9 +442,10 @@ def compute_track_metrics(t, kps, confs, bbox_heights, window_s,
 
     return {
         "n_pose_frames": int(n),
-        "looked_left": bool(n_left > 0),
-        "looked_right": bool(n_right > 0),
-        "n_head_turns": int(n_left + n_right),
+        "looked_left": bool(n_left > 0) if observed else None,
+        "looked_right": bool(n_right > 0) if observed else None,
+        "n_head_turns": int(n_left + n_right) if observed else None,
+        "n_pre_frames": n_pre,
         "cadence_hz": round(cadence, 3) if cadence == cadence else None,
         "step_count": step_count,
         "median_kp_conf": round(med_conf, 3) if med_conf == med_conf else None,
@@ -470,7 +478,7 @@ def match_tracks_to_detections(track_boxes, det_boxes, iou_thr=IOU_MATCH_THR):
                 pairs.append((v, tid, j))
     pairs.sort(key=lambda p: -p[0])
     used_t, used_d, out = set(), set(), {}
-    for v, tid, j in pairs:
+    for _, tid, j in pairs:
         if tid in used_t or j in used_d:
             continue
         used_t.add(tid)
@@ -599,8 +607,9 @@ def run_pose_behavior(video_path, output_csv=None, target_hz=TARGET_HZ,
         if total_frames > 0:
             f1 = min(f1, total_frames - 1)
         f0 = (f0 // stride) * stride
+        # f is the 0-based video position; track frame ids are 1-based.
         for f in range(f0, f1 + 1, stride):
-            if itp.box_at(float(f)) is not None:
+            if itp.box_at(float(f + 1)) is not None:
                 frame_tracks.setdefault(f, []).append(tid)
     if not frame_tracks:
         return _write_empty("No frames overlap [B2] coverage for crossed tracks.")
@@ -628,7 +637,7 @@ def run_pose_behavior(video_path, output_csv=None, target_hz=TARGET_HZ,
         if not ok:
             break
         try:
-            res = model.predict(img, conf=det_conf, device=device, verbose=False)[0]
+            res = model.predict(img, conf=det_conf, device=device, verbose=False, **NMS)[0]
         except Exception as e:
             print(f"[pose_behavior][warn] pose inference failed at frame {f}: {e}")
             continue
@@ -642,12 +651,12 @@ def run_pose_behavior(video_path, output_csv=None, target_hz=TARGET_HZ,
 
         track_boxes = {}
         for tid in frame_tracks[f]:
-            b = interps[tid].box_at(float(f))
+            b = interps[tid].box_at(float(f + 1))
             if b is not None:
                 track_boxes[tid] = b
         assign = match_tracks_to_detections(track_boxes, list(det_boxes),
                                             iou_thr=iou_match_thr)
-        t_frame = f / fps
+        t_frame = (f + 1) / fps
         for tid, j in assign.items():
             a = acc[tid]
             a["t"].append(t_frame)
@@ -666,8 +675,8 @@ def run_pose_behavior(video_path, output_csv=None, target_hz=TARGET_HZ,
         a = acc[tid]
         if not a["t"]:
             rows.append({"track_id": tid, "n_pose_frames": 0,
-                         "looked_left": False, "looked_right": False,
-                         "n_head_turns": 0, "cadence_hz": None,
+                         "looked_left": None, "looked_right": None,
+                         "n_head_turns": None, "n_pre_frames": 0, "cadence_hz": None,
                          "step_count": None, "median_kp_conf": None,
                          "reliable": False})
             continue
@@ -678,8 +687,9 @@ def run_pose_behavior(video_path, output_csv=None, target_hz=TARGET_HZ,
         rows.append(stats)
 
     out = pd.DataFrame(rows, columns=OUTPUT_COLUMNS)
+    out["n_head_turns"] = out["n_head_turns"].astype("Int64")
     out.to_csv(output_csv, index=False)
-    n_rel = int(out["reliable"].fillna(False).astype(bool).sum()) if not out.empty else 0
+    n_rel = int(out["reliable"].eq(True).sum()) if not out.empty else 0
     print(f"[pose_behavior] {len(out)} crossed tracks ({n_rel} reliable). "
           f"Saved to {output_csv}")
     return output_csv

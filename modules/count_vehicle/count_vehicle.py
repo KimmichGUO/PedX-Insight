@@ -1,9 +1,12 @@
 import os
+from collections import Counter, defaultdict
+
 import cv2
 import pandas as pd
-from ultralytics import YOLO
 import torch
-from collections import defaultdict, Counter
+from ultralytics import YOLO
+
+from modules.detection import NMS, precision
 from modules.paths import RESULTS_ROOT
 
 # Output-schema vehicle types (kept identical so [V6]vehicle_count.csv rows never change).
@@ -105,7 +108,7 @@ def vehicle_count(
     if output_csv_path is None:
         output_csv_path = os.path.join(output_dir, "[V6]vehicle_count.csv")
 
-    count_dict = {name: 0 for name in id2name.values()}
+    count_dict = dict.fromkeys(id2name.values(), 0)
 
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
@@ -119,8 +122,6 @@ def vehicle_count(
         fps = 30.0
 
     allowed_classes = list(class_map.keys())
-    use_half = device == "cuda"          # FP16 roughly halves GPU inference time
-
     # Dual counting lines: a horizontal line only registers vertically-moving traffic,
     # which systematically missed cross traffic moving left-right through the frame
     # (confirmed finding). A track is counted once, when it first crosses EITHER line.
@@ -152,8 +153,9 @@ def vehicle_count(
             tracker="bytetrack.yaml",
             conf=conf_thresh,
             classes=allowed_classes,
-            half=use_half,
             verbose=False,
+            **NMS,
+            **precision(device),
         )
 
         boxes = track_results[0].boxes
@@ -161,18 +163,15 @@ def vehicle_count(
             continue
 
         timestamp = round(frame_idx / fps, 3)
-        for box, track_id, cls_id, conf in zip(
-                boxes.xyxy, boxes.id, boxes.cls, boxes.conf
-        ):
-            track_id = int(track_id.cpu().numpy())
-            cls_id = int(cls_id.cpu().numpy())
-            conf = float(conf.cpu().numpy())
+        # One transfer per frame. Columns: x1, y1, x2, y2, track_id, conf, cls.
+        for x1, y1, x2, y2, track_id, conf, cls_id in boxes.data.cpu().numpy():
+            track_id, cls_id, conf = int(track_id), int(cls_id), float(conf)
 
             if cls_id not in class_map or conf < conf_thresh:
                 continue
 
             vtype = class_map[cls_id]
-            x1, y1, x2, y2 = [float(v) for v in box.cpu().numpy()]
+            x1, y1, x2, y2 = float(x1), float(y1), float(x2), float(y2)
             cx = (x1 + x2) / 2.0
             cy = (y1 + y2) / 2.0
 

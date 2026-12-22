@@ -1,25 +1,9 @@
 import argparse
+import math
+import os
 import subprocess
 import sys
-import os
-import math
-
-
-
-
-
-import warnings
-
-warnings.filterwarnings("ignore", category=UserWarning, module='pkg_resources')
-
-
-# Modes whose failure is reported but does not fail the batch. Now EMPTY: 'sidewalk' and
-# 'pose' were promoted 2026-07-24 after succeeding on all 11 batch cities ([E9] 86.8%
-# non-empty polygon rate; [P12] real pose output, median keypoint confidence 0.73-0.96).
-# Leaving them soft would let a real failure exit 0 and have run.py mark the video
-# finished=TRUE — the exact silent gap that left Toronto/Cincinnati without [E9]/[P12].
-# 'ag' left this set 2026-07-16 (reimplemented on YuNet + genderage.onnx).
-OPTIONAL_MODES = set()
+from pathlib import Path
 
 # Modes that only dispatch other modes as subprocesses.
 ORCHESTRATOR_MODES = {"mul_all", "single_all", "pedestrian", "vehicle", "environment"}
@@ -76,17 +60,20 @@ def main():
     )
     parser.add_argument("--plan", action="store_true", help="Print the dependency plan without loading models")
     parser.add_argument("--resume-failed", action="store_true", help="Reuse verified stages from the same video/configuration/code")
+    parser.add_argument("--workers", type=int, default=None,
+                        help="Stages to run at the same time (default: PEDX_PIPELINE_WORKERS or up to 4)")
     args = parser.parse_args()
     if not math.isfinite(args.analysis_interval) or args.analysis_interval <= 0:
         parser.error("--analysis_interval must be finite and positive")
-    from modules.pipeline import build_plan, execute_pipeline
+    if args.workers is not None and args.workers < 1:
+        parser.error("--workers must be positive")
+    from modules.pipeline import VIDEO_MODES, build_plan, default_workers, execute_pipeline
     if args.plan:
         for mode in ([args.mode] if args.mode in {"localize", "scene_seg"} else build_plan(args.mode)):
             print(mode)
         return
     if args.mode in ORCHESTRATOR_MODES:
         if args.mode == "mul_all":
-            from pathlib import Path
             directory = Path(args.source_video_path)
             if not directory.is_dir():
                 parser.error(f"not a video directory: {directory}")
@@ -95,14 +82,25 @@ def main():
             videos = [args.source_video_path]
         failed = []
         for video in videos:
-            manifest = execute_pipeline(video, args.mode, args.analysis_interval, args.weights_yolo,
-                                        resume=args.resume_failed)
-            if manifest["status"] not in {"complete", "partial"}:
+            # One unusable or locked video must not end a batch.
+            try:
+                manifest = execute_pipeline(video, args.mode, args.analysis_interval, args.weights_yolo,
+                                            resume=args.resume_failed,
+                                            workers=args.workers or default_workers())
+                usable = manifest["status"] in {"complete", "partial"}
+            except (OSError, RuntimeError, ValueError) as error:
+                print(f"[FAIL] {video}: {error}", flush=True)
+                usable = False
+            if not usable:
                 failed.append(str(video))
         if failed:
             print(f"[FAIL] incomplete videos: {failed}", flush=True)
             sys.exit(1)
         return
+    if args.mode in VIDEO_MODES and not Path(args.source_video_path).is_file():
+        # Stop before the finished results of a deleted video are archived or replaced.
+        print(f"[FAIL] {args.mode} needs the source video: {args.source_video_path}", flush=True)
+        sys.exit(1)
     from modules.pipeline import standalone_run
     with standalone_run(args.source_video_path, args.mode):
         _run_mode(args)
@@ -197,7 +195,7 @@ def _run_mode(args):
             "--video", args.source_video_path,
             "--analyze_interval_sec", str(args.analysis_interval)
         ]
-        result = subprocess.run(cmd)
+        result = subprocess.run(cmd, check=False)
         if result.returncode != 0:
             sys.exit(result.returncode)
     elif args.mode == "scene_seg":
@@ -355,10 +353,8 @@ def _run_mode(args):
     else:
         print(f"Unknown mode: {args.mode}")
 
-    # Provenance ([A0]): which code revision and weights produced this mode's outputs.
-    # Orchestrator modes are skipped -- each sub-mode they spawn records itself. Reached
-    # only when the mode returned normally (a raised exception exits before this line).
-    if args.mode not in ORCHESTRATOR_MODES:
+    # Provenance ([A0]) of a mode that was started on its own. The pipeline records its stages.
+    if not os.environ.get("PEDX_PIPELINE_RUN_ID"):
         from modules.provenance import record_mode_run
         record_mode_run(args.source_video_path, args.mode, started_utc, parameters=vars(args))
 

@@ -11,20 +11,22 @@ This version measures a metric velocity on the pedestrian's foot-point trajector
 per-person height-prior scale used by [S1], and subtracts camera motion from
 [B3]ego_motion.csv when the camera is moving. A pedestrian is "waiting" while their
 metric speed is below `wait_speed_mps`; contiguous waiting spans of at least
-`min_wait_seconds` are summed. Output column names (track_id, waiting_time) are
-unchanged.
+`min_wait_seconds` are summed. The speed is the displacement over about 1 s, and gaps
+of up to MAX_MISSED_SAMPLES missed detections are bridged. Output column names
+(track_id, waiting_time) are unchanged.
 """
 
 import os
-import math
+
 import numpy as np
 import pandas as pd
 
-from modules.speed.speed_estimation import _resolve_assumed_height_m, _rolling_median
 from modules.paths import RESULTS_ROOT
+from modules.speed.speed_estimation import _resolve_assumed_height_m, _rolling_median, chord_speeds
 
 WAIT_SPEED_MPS = 0.3
 MIN_WAIT_SECONDS = 1.0
+MAX_MISSED_SAMPLES = 4
 OUTPUT_COLUMNS = ["track_id", "waiting_time", "observed_duration_s", "unobserved_gap_count"]
 
 
@@ -67,7 +69,8 @@ def run_waiting_time_analysis(video_path, csv_path=None, output_csv=None,
     cadence = np.diff(np.sort(pd.to_numeric(df["timestamp"], errors="coerce").dropna().unique()))
     cadence = cadence[np.isfinite(cadence) & (cadence > 0)]
     if max_gap_seconds is None:
-        max_gap_seconds = min(1.5, 1.5 * float(np.median(cadence))) if cadence.size else 1.5
+        max_gap_seconds = (min(1.5, (MAX_MISSED_SAMPLES + 1.5) * float(np.median(cadence)))
+                           if cadence.size else 1.5)
     if not np.isfinite(max_gap_seconds) or max_gap_seconds <= 0:
         raise ValueError("max_gap_seconds must be finite and positive")
 
@@ -112,21 +115,16 @@ def run_waiting_time_analysis(video_path, csv_path=None, output_csv=None,
             foot_x[indices] = _rolling_median(foot_x[indices], smooth_window)
             foot_y[indices] = _rolling_median(foot_y[indices], smooth_window)
 
+        h_avg = 0.5 * (h_px[:-1] + h_px[1:])
+        valid = (np.isfinite(gaps) & (gaps > 0) & (gaps <= max_gap_seconds)
+                 & np.isfinite(h_avg) & (h_avg > 1)
+                 & np.isfinite(np.diff(foot_x)) & np.isfinite(np.diff(foot_y)))
+        speeds = chord_speeds(t, foot_x, foot_y, h_avg / assumed_height_m, valid)
+
         waiting_total = 0.0
         observed_duration = 0.0
         seg = 0.0
-        for i in range(len(g) - 1):
-            dt = t[i + 1] - t[i]
-            h_avg = 0.5 * (h_px[i] + h_px[i + 1])
-            if not np.isfinite(dt) or dt <= 0 or dt > max_gap_seconds or not np.isfinite(h_avg) or h_avg <= 1:
-                if seg >= min_wait_seconds:
-                    waiting_total += seg
-                seg = 0.0
-                continue
-            scale = h_avg / assumed_height_m
-            dxp = foot_x[i + 1] - foot_x[i]      # foot series already ego-compensated
-            dyp = foot_y[i + 1] - foot_y[i]
-            v = (math.hypot(dxp, dyp) / scale) / dt
+        for dt, v in zip(gaps, speeds):
             if not np.isfinite(v):
                 if seg >= min_wait_seconds:
                     waiting_total += seg

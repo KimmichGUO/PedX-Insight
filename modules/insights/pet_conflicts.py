@@ -12,8 +12,9 @@ Pipeline:
      on a static clip is harmless; the old global `median step_px >= 1` switch left
      partially-panning videos fully uncompensated). Each crossing is then gated on
      LOCAL camera sanity over its own conflict window (see below).
-  2. Grid the ground plane into ~1 m cells whose pixel side is scale(y):
-     [S2] a*y+b when quality=='good' (with an implied-stature sanity guard),
+  2. Grid the ground plane into ~1 m cells with one pixel side per crossing:
+     [S2] a*y+b at the pedestrian's median image row when quality=='good' (with
+     an implied-stature sanity guard),
      else the pedestrian's own [S1] scale_px_per_m_median, else a bbox-height prior.
   3. Stamp per-cell occupancy intervals: pedestrian foot point ((x1+x2)/2, y2)
      from [B2] restricted to [started_frame, ended_frame] +/- pad_s; vehicle ground
@@ -62,12 +63,14 @@ import os
 import numpy as np
 import pandas as pd
 
-from modules.speed.speed_estimation import (EGO_SMOOTH_SAMPLES,
-                                            EGO_STATIC_MAX_EXPANSION,
-                                            _resolve_assumed_height_m,
-                                            _rolling_median,
-                                            estimate_ego_expansion)
 from modules.paths import RESULTS_ROOT
+from modules.speed.speed_estimation import (
+    EGO_SMOOTH_SAMPLES,
+    EGO_STATIC_MAX_EXPANSION,
+    _resolve_assumed_height_m,
+    _rolling_median,
+    estimate_ego_expansion,
+)
 
 OUTPUT_COLUMNS = [
     "track_id", "veh_track_id", "veh_type", "min_pet_s", "first_agent",
@@ -145,7 +148,9 @@ def _densify(t, x, y, scale_fn, gap_break_s):
                 ts.append(t[i] + f * dt)
                 xs.append(x[i] + f * (x[i + 1] - x[i]))
                 ys.append(y[i] + f * (y[i + 1] - y[i]))
-        ts.append(t[i + 1]); xs.append(x[i + 1]); ys.append(y[i + 1])
+        ts.append(t[i + 1])
+        xs.append(x[i + 1])
+        ys.append(y[i + 1])
     return np.asarray(ts), np.asarray(xs), np.asarray(ys)
 
 
@@ -525,8 +530,9 @@ def run_pet_conflicts(video_path, tracks_csv=None, vehicle_csv=None, crossing_cs
             s_med = stripe_a * med_row + stripe_b
             implied_h = (median_h / s_med) if s_med > 1 else float("inf")
             if MIN_IMPLIED_HEIGHT_M <= implied_h <= MAX_IMPLIED_HEIGHT_M:
-                a, b = stripe_a, stripe_b
-                scale_fn = lambda yy, a=a, b=b: a * yy + b
+                # Constant: the cell grid lives in ego-compensated coordinates, where
+                # y is not an image row.
+                scale_fn = lambda yy, c=s_med: c
                 scale_source = "stripe_ground_plane"
         if scale_fn is None and tid in s1_scale:
             const = s1_scale[tid]

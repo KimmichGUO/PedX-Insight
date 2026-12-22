@@ -1,11 +1,13 @@
 import re
+import sys
+from pathlib import Path
 
 import pandas as pd
-from pathlib import Path
-from modules.paths import RESULTS_ROOT, SUMMARY_ROOT
-from modules.mapping_utils import find_city_in_mapping
-from modules.pipeline import read_manifest
+
 from modules.localization.localize import localization_succeeded
+from modules.mapping_utils import find_city_in_mapping
+from modules.paths import RESULTS_ROOT, SUMMARY_ROOT
+from modules.pipeline import read_manifest
 
 LOCATION_FIELDS = ['lat', 'lon', 'confidence_level', 'confidence_spread_m', 'street_names',
                    'candidates', 'route_latlon', 'route_length_m', 'trajectory_source']
@@ -161,4 +163,5 @@ def main(results_root=None, mapping_path=None, output_root=None):
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(errors="backslashreplace")
     main()

@@ -1,14 +1,13 @@
-import os
 import re
-import pandas as pd
-import ast
+import sys
 from pathlib import Path
+
+import pandas as pd
+
 from modules.completeness import publication_issues
 from modules.mapping_utils import clean_mapping, find_city_in_mapping
 from modules.paths import RESULTS_ROOT, SUMMARY_ROOT
-from modules.quality import METADATA_COLUMNS, video_metadata
-
-
+from modules.quality import DETECTOR_FAMILIES, METADATA_COLUMNS, video_metadata
 
 PEDESTRIAN_COLUMNS = ['track_id',
  'crossed',
@@ -23,6 +22,7 @@ PEDESTRIAN_COLUMNS = ['track_id',
  'walking_speed_mps',
  'crossing_speed_mps',
  'decision_delay_s',
+ 'speed_reliable',
  'backpack',
  'umbrella',
  'handbag',
@@ -110,7 +110,7 @@ def main(results_root=None, mapping_path=None, output_root=None):
     all_pedestrian_data = []
 
     # Iterate through all folders under analysis_results
-    for folder_path in final_results_path.iterdir():
+    for folder_path in sorted(final_results_path.iterdir()):
         if not folder_path.is_dir():
             continue
 
@@ -206,7 +206,8 @@ def main(results_root=None, mapping_path=None, output_root=None):
         # instead of '1'. The Visualizer's importer parses these with a strict
         # `value === '1'` boolean check, so on 2026-09-07 that widening silently published
         # 156 risky pedestrians as NOT risky. Int64 keeps the tokens 1 / 0 / '' (empty).
-        for _flag in ('risky_crossing', 'run_red_light', 'crosswalk_use_or_not', 'phone_using'):
+        for _flag in ('risky_crossing', 'run_red_light', 'crosswalk_use_or_not', 'phone_using',
+                      *DETECTOR_FAMILIES['belongings'], *DETECTOR_FAMILIES['clothing']):
             if _flag in result_df.columns:
                 result_df[_flag] = pd.to_numeric(result_df[_flag], errors='coerce').astype('Int64')
 
@@ -214,7 +215,7 @@ def main(results_root=None, mapping_path=None, output_root=None):
         output_csv_path.parent.mkdir(parents=True, exist_ok=True)
         # Save to CSV
         result_df.to_csv(output_csv_path, index=False, encoding='utf-8')
-        print(f"\nSuccessfully processed {len(set([row['city_link'] for row in all_pedestrian_data]))} folders")
+        print(f"\nSuccessfully processed {len({row['city_link'] for row in all_pedestrian_data})} folders")
         print(f"Total collected {len(all_pedestrian_data)} pedestrian records")
         print(f"Results saved to {output_csv_path}")
         print(f"Output file contains {len(result_df)} rows and {len(result_df.columns)} columns")
@@ -226,4 +227,5 @@ def main(results_root=None, mapping_path=None, output_root=None):
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(errors="backslashreplace")
     main()

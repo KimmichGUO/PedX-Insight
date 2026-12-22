@@ -13,7 +13,7 @@ we fit
     scale(y) = a * y + b            [pixels per metre]
 
 from stripe-period samples measured at several depths/frames. [S1] then converts a
-pedestrian's foot-point displacement using scale(foot_y) — a real ground-plane
+pedestrian's foot-point displacement using scale(foot_y), a real ground-plane
 calibration rather than a stature guess.
 
 Robustness: the period is recovered by AUTOCORRELATION of the ROI intensity profile
@@ -29,20 +29,21 @@ are recorded in the output for auditability.
 
 import ast
 import os
+
 import numpy as np
 import pandas as pd
+
 from modules.paths import RESULTS_ROOT
 
 try:
     import cv2
-except Exception:                      # pragma: no cover
+except Exception:  # pragma: no cover
     cv2 = None
 
-DEFAULT_STRIPE_PERIOD_M = 1.0          # 0.5 m stripe + 0.5 m gap (typical EU zebra)
+DEFAULT_STRIPE_PERIOD_M = 1.0  # 0.5 m stripe + 0.5 m gap (typical EU zebra)
 MIN_AUTOCORR_CONF = 0.30
 MIN_SAMPLES = 4
-OUTPUT_COLUMNS = ["a", "b", "n_samples", "fit_residual_px", "stripe_period_m",
-                  "median_scale_px_per_m", "quality"]
+OUTPUT_COLUMNS = ["a", "b", "n_samples", "fit_residual_px", "stripe_period_m", "median_scale_px_per_m", "quality"]
 
 
 def dominant_period(profile, min_lag=4, min_period=8):
@@ -52,7 +53,7 @@ def dominant_period(profile, min_lag=4, min_period=8):
     A valid period must be a genuine INTERIOR local maximum of the autocorrelation
     that is preceded by a real dip. Smooth, non-periodic profiles (shading gradients,
     shadows, plain asphalt) have autocorrelation ~1 at small lags, so a bare argmax
-    returned period==min_lag with conf~0.9 — the degenerate 4 px/m calibration seen
+    returned period==min_lag with conf~0.9, the degenerate 4 px/m calibration seen
     on live dashcam footage. Boundary peaks and dipless "peaks" are now rejected, and
     the profile must contain at least 3 full periods. Pure function -> unit-testable."""
     p = np.asarray(profile, dtype=float)
@@ -62,16 +63,16 @@ def dominant_period(profile, min_lag=4, min_period=8):
     denom = float(np.dot(p, p))
     if denom < 1e-9:
         return None, 0.0
-    ac = np.correlate(p, p, mode="full")[p.size - 1:] / denom
+    ac = np.correlate(p, p, mode="full")[p.size - 1 :] / denom
     hi = p.size // 2
     if hi <= min_lag + 1:
         return None, 0.0
     seg = ac[min_lag:hi]
     k = int(np.argmax(seg)) + min_lag
     conf = float(max(0.0, ac[k]))
-    if k <= min_lag or k >= hi - 1:          # peak at the search boundary != a period
+    if k <= min_lag or k >= hi - 1:  # peak at the search boundary != a period
         return None, 0.0
-    if k < min_period or k * 3 > p.size:     # too fine to be a stripe / <3 periods visible
+    if k < min_period or k * 3 > p.size:  # too fine to be a stripe / <3 periods visible
         return None, 0.0
     if float(np.min(ac[1:k])) > 0.5 * conf:  # no real dip before the peak -> not periodic
         return None, 0.0
@@ -86,7 +87,7 @@ def stripe_scale_from_roi(gray_roi, stripe_period_m=DEFAULT_STRIPE_PERIOD_M):
     if gray_roi is None or gray_roi.size == 0 or min(gray_roi.shape[:2]) < 12:
         return None, 0.0
     cand = []
-    for axis in (0, 1):                      # axis0 -> column profile (period along x)
+    for axis in (0, 1):  # axis0 -> column profile (period along x)
         prof = gray_roi.mean(axis=axis)
         per, conf = dominant_period(prof)
         if per:
@@ -107,8 +108,9 @@ def _parse_boxes(cell):
         return []
 
 
-def run_scale_calibration(video_path, crosswalk_csv=None, output_csv=None,
-                          stripe_period_m=DEFAULT_STRIPE_PERIOD_M, max_frames=60):
+def run_scale_calibration(
+    video_path, crosswalk_csv=None, output_csv=None, stripe_period_m=DEFAULT_STRIPE_PERIOD_M, max_frames=60
+):
     video_name = os.path.splitext(os.path.basename(video_path))[0]
     output_dir = os.path.join(RESULTS_ROOT, video_name)
     os.makedirs(output_dir, exist_ok=True)
@@ -121,32 +123,46 @@ def run_scale_calibration(video_path, crosswalk_csv=None, output_csv=None,
         pd.DataFrame([row] if row else [], columns=OUTPUT_COLUMNS).to_csv(output_csv, index=False)
 
     if cv2 is None:
-        _write(None); print("[scale] OpenCV unavailable."); return output_csv
+        _write(None)
+        print("[scale] OpenCV unavailable.")
+        return output_csv
     if not (os.path.exists(crosswalk_csv) and os.path.getsize(crosswalk_csv) > 0):
-        _write(None); print("[scale] No [E7] crosswalk data; no stripe calibration."); return output_csv
+        _write(None)
+        print("[scale] No [E7] crosswalk data; no stripe calibration.")
+        return output_csv
 
     try:
         cw = pd.read_csv(crosswalk_csv)
     except Exception as e:
-        _write(None); print(f"[scale] could not read {crosswalk_csv}: {e}"); return output_csv
+        _write(None)
+        print(f"[scale] could not read {crosswalk_csv}: {e}")
+        return output_csv
 
     if "crosswalk_detected" not in cw.columns or "crosswalk_boxes" not in cw.columns:
-        _write(None); print("[scale] [E7] malformed."); return output_csv
+        _write(None)
+        print("[scale] [E7] malformed.")
+        return output_csv
 
     hits = cw[cw["crosswalk_detected"].astype(str).str.lower() == "yes"]
     if hits.empty:
-        _write(None); print("[scale] No crosswalk detected in this video."); return output_csv
+        _write(None)
+        print("[scale] No crosswalk detected in this video.")
+        return output_csv
 
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
-        cap.release(); _write(None)
-        print(f"[scale] Video unavailable ({video_path})."); return output_csv
+        cap.release()
+        _write(None)
+        print(f"[scale] Video unavailable ({video_path}).")
+        return output_csv
 
     boxes_by_frame = {}
-    for _, r in hits.iterrows():
-        b = _parse_boxes(r["crosswalk_boxes"])
-        if b:
-            boxes_by_frame[int(r["frame_id"])] = b
+    parsed = {}  # [E7] repeats a box string over many frames
+    for frame_id, cell in zip(hits["frame_id"], hits["crosswalk_boxes"]):
+        if cell not in parsed:
+            parsed[cell] = _parse_boxes(cell)
+        if parsed[cell]:
+            boxes_by_frame[int(frame_id)] = parsed[cell]
     # Spread samples across the WHOLE video. [E7] is forward-filled per native frame, so
     # taking the first max_frames keys grabbed ~2 s of near-identical clones whose zero
     # variance then self-certified the fit as 'good'.
@@ -154,7 +170,7 @@ def run_scale_calibration(video_path, crosswalk_csv=None, output_csv=None,
     step = max(1, len(all_f) // max_frames)
     wanted = all_f[::step][:max_frames]
 
-    samples = []          # (roi_center_y, scale_px_per_m)
+    samples = []  # (roi_center_y, scale_px_per_m)
     for fid in wanted:
         # [E7] frame_id is 0-based (crosswalk.py counts from 0), so seek to fid directly;
         # fid-1 (correct for the tracker's 1-based ids) returned the frame BEFORE the boxes.
@@ -183,11 +199,13 @@ def run_scale_calibration(video_path, crosswalk_csv=None, output_csv=None,
 
     # Clones (the same box re-detected / forward-filled) are not independent evidence:
     # count unique (y, scale) pairs, not raw rows.
-    unique_samples = sorted(set((round(y, 1), round(s, 2)) for y, s in samples))
+    unique_samples = sorted({(round(y, 1), round(s, 2)) for y, s in samples})
     if len(unique_samples) < MIN_SAMPLES:
         _write(None)
-        print(f"[scale] Only {len(unique_samples)} distinct stripe samples (<{MIN_SAMPLES}); "
-              f"no calibration -> [S1] keeps the height prior.")
+        print(
+            f"[scale] Only {len(unique_samples)} distinct stripe samples (<{MIN_SAMPLES}); "
+            f"no calibration -> [S1] keeps the height prior."
+        )
         return output_csv
 
     ys = np.array([s[0] for s in unique_samples], dtype=float)
@@ -202,18 +220,27 @@ def run_scale_calibration(video_path, crosswalk_csv=None, output_csv=None,
     # Quality: fit must explain the samples to within ~25% of the typical scale.
     quality = "good" if (med > 0 and resid / med <= 0.25) else "poor"
 
-    _write({
-        "a": round(float(a), 6), "b": round(float(b), 4), "n_samples": len(unique_samples),
-        "fit_residual_px": round(resid, 3), "stripe_period_m": stripe_period_m,
-        "median_scale_px_per_m": round(med, 3), "quality": quality,
-    })
-    print(f"[scale] {len(samples)} stripe samples -> scale(y)={a:.4f}*y+{b:.2f} px/m "
-          f"(median {med:.1f}, residual {resid:.1f}, {quality}). Saved to {output_csv}")
+    _write(
+        {
+            "a": round(float(a), 6),
+            "b": round(float(b), 4),
+            "n_samples": len(unique_samples),
+            "fit_residual_px": round(resid, 3),
+            "stripe_period_m": stripe_period_m,
+            "median_scale_px_per_m": round(med, 3),
+            "quality": quality,
+        }
+    )
+    print(
+        f"[scale] {len(samples)} stripe samples -> scale(y)={a:.4f}*y+{b:.2f} px/m "
+        f"(median {med:.1f}, residual {resid:.1f}, {quality}). Saved to {output_csv}"
+    )
     return output_csv
 
 
 if __name__ == "__main__":
     import argparse
+
     ap = argparse.ArgumentParser(description="Crosswalk-stripe ground-plane scale ([S2]).")
     ap.add_argument("--source_video_path", required=True)
     ap.add_argument("--stripe_period_m", type=float, default=DEFAULT_STRIPE_PERIOD_M)

@@ -1,14 +1,14 @@
 """Machine-readable validity; raw history is retained separately from eligibility."""
-import json
 import datetime
+import json
 import math
-from pathlib import Path
 import re
 import unicodedata
+from pathlib import Path
 
 import pandas as pd
 
-from modules.pipeline import read_manifest
+from modules.pipeline import file_hash, read_manifest
 
 METADATA_COLUMNS = ["city_id", "searched_city_id", "verified_city_id", "eligibility_status",
     "location_verification_source", "admin1_code", "discovery_run_id", "discovered_at", "sampling_strategy", "search_order",
@@ -56,6 +56,26 @@ def _status(status, reason):
     return {"status": status, "reason": reason}
 
 
+def _segmented_crosswalk(folder):
+    """True when [E7] came from the segmentation detector. [E10] alone does not show that."""
+    folder = Path(folder)
+    detection = folder / "[E7]crosswalk_detection.csv"
+    if not (folder / "[E10]scene_segmentation.csv").is_file():
+        return False
+    stage = ((read_manifest(folder) or {}).get("stages") or {}).get("crosswalk") or {}
+    outputs = stage.get("outputs") or {}
+    try:
+        if (stage.get("status") == "complete" and "[E10]scene_segmentation.csv" in outputs
+                and outputs.get(detection.name, {}).get("sha256") == file_hash(detection)):
+            return True
+        # Only revisions with the segmentation detector record a model assets digest.
+        runs = pd.read_csv(folder / "[A0]provenance.csv")
+        latest = runs[runs["mode"] == "crosswalk"].tail(1)
+        return bool(len(latest)) and pd.notna(latest["model_assets_digest"].iloc[0])
+    except (OSError, ValueError, KeyError, AttributeError):
+        return False
+
+
 def metric_validity(folder):
     invalid = {"weather": "Weather classifier failed JAAD validation.",
         "main_weather": "Weather classifier failed JAAD validation.",
@@ -70,15 +90,16 @@ def metric_validity(folder):
         "risky_crossing_ratio", "run_red_light", "run_red_light_rate", "run_red_light_ratio",
         "phone_using", "phone_usage_rate", "phone_usage_ratio", "walking_speed_mps", "crossing_speed_mps",
         "measured_avg_walking_speed_mps", "measured_walking_speed", "measured_crossing_speed_mps",
-        "measured_crossing_speed", "decision_delay_s", "vehicle_median_speed_mps", "vehicle_p85_speed_mps",
+        "measured_crossing_speed", "decision_delay_s", "speed_reliable", "vehicle_median_speed_mps", "vehicle_p85_speed_mps",
         "pet_severe_conflicts", "pet_moderate_conflicts", "pet_queued_interactions", "pet_min_s",
         "mean_headway_s", "platoon_frac", "vehicle_flow_per_min", "anticipatory_start_frac",
         "mean_red_exposure_s", "hesitation_rate", "aborted_start_rate", "evasive_event_count",
         "n_social_groups", "grouped_pedestrians", "look_before_cross_frac", "looked_both_ways_frac",
-        "median_cadence_hz", "cadence_n", "waiting_time", "avg_road_width", "sidewalk_prob", "traffic_light_prob"]
+        "median_cadence_hz", "cadence_n", "hesitation_n", "look_before_cross_n",
+        "waiting_time", "avg_road_width", "sidewalk_prob", "traffic_light_prob"]
     for key in experimental:
         result[key] = _status("experimental", "Global transfer/calibration is unverified; inspect coverage and validation evidence.")
-    segmented = (Path(folder) / "[E10]scene_segmentation.csv").is_file()
+    segmented = _segmented_crosswalk(folder)
     for key in ("crosswalk_prob", "crosswalk", "crosswalk_usage_rate", "crosswalk_usage_ratio", "crosswalk_use_or_not"):
         result[key] = _status("experimental" if segmented else "invalid_legacy",
             "Presence validated on JAAD; global transfer, box geometry and usage remain unverified."
@@ -246,21 +267,23 @@ def apply_metric_policy(frame, *, include_experimental=False):
     preserve = set(METADATA_COLUMNS) | {"city", "link", "city_link", "video_name", "track_id", "state", "country", "iso3", "continent",
         "lat", "lon", "gmp", "population_city", "population_country", "traffic_mortality", "literacy_rate",
         "avg_height", "med_age", "gini", "crossing_time", "crossing_speed", "pipeline_version", "cluster",
-        "risky_crossing_coverage", "measured_crossing_speed_n", "code_version", "code_version_mixed",
+        "risky_crossing_coverage", "run_red_light_coverage", "hesitation_n", "look_before_cross_n",
+        "measured_crossing_speed_n", "code_version", "code_version_mixed",
         "duration_seconds", "duration_source", "total_frames", "data_collected_date"}
     measured = [column for column in out.columns if column not in preserve]
     for column in measured:
         out[column] = out[column].astype(object)
     families = {column: family for family, columns in DETECTOR_FAMILIES.items() for column in columns}
-    for index, row in out.iterrows():
-        eligible = str(row.get("eligible_for_comparison", "")).strip().lower() in {"true", "1", "1.0"}
-        encoded = row.get("metric_validity")
+
+    def blocked(eligible, encoded):
+        """Positions of the measured columns that a row with this policy must not publish."""
         try:
             policies = json.loads(encoded) if isinstance(encoded, str) else (encoded if isinstance(encoded, dict) else {})
         except ValueError:
             policies = {}
         if not isinstance(policies, dict):
             policies = {}
+        result = []
         for column in measured:
             family = families.get(column)
             family_rule = policies.get(family, {})
@@ -268,5 +291,21 @@ def apply_metric_policy(frame, *, include_experimental=False):
             rule = policies.get(column, family_rule)
             status = rule.get("status", "unknown") if isinstance(rule, dict) else "unknown"
             if not eligible or status not in allowed or (family in policies and family_status not in allowed):
-                out.at[index, column] = pd.NA
+                result.append(out.columns.get_loc(column))
+        return tuple(result)
+
+    # All pedestrians of a video share one policy, so each distinct policy is resolved once.
+    # Cells are addressed by position: index labels may repeat.
+    flags = out["eligible_for_comparison"] if "eligible_for_comparison" in out else [""] * len(out)
+    encodings = out["metric_validity"] if "metric_validity" in out else [None] * len(out)
+    resolved, rows = {}, {}
+    for position, (flag, encoded) in enumerate(zip(flags, encodings)):
+        key = (str(flag).strip().lower() in {"true", "1", "1.0"},
+               encoded if isinstance(encoded, str) else id(encoded))
+        if key not in resolved:
+            resolved[key] = blocked(key[0], encoded)
+        rows.setdefault(resolved[key], []).append(position)
+    for columns, positions in rows.items():
+        if columns:
+            out.iloc[positions, list(columns)] = pd.NA
     return out

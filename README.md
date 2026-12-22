@@ -2,19 +2,17 @@
 
 ## Installation & Environment
 
+Install [uv](https://docs.astral.sh/uv/), then choose one PyTorch build:
+
 ```bash
-python -m venv .venv
-# Windows: .venv\Scripts\activate    |    Linux/macOS: source .venv/bin/activate
-pip install -r requirements.txt
+uv sync --locked --extra cu132   # NVIDIA GPU
+uv sync --locked --extra cpu     # no GPU
 ```
 
-Dependencies are pinned to their **newest** releases (July 2026), including the numpy 2.5.x and
-OpenCV 5.x majors. Install CUDA builds of `torch`/`torchvision` from the appropriate PyTorch
-index for your platform if you want GPU inference.
-
-`paddlex` was removed (it caps `numpy<2.4`); age/gender (`--mode ag`) now runs on OpenCV's
-YuNet face detector + InsightFace `genderage.onnx` instead, with weights auto-downloaded on first
-use. See [`AGENTS.md`](AGENTS.md) for the dependency policy.
+`pyproject.toml` declares the dependencies and `uv.lock` pins every package by hash for Linux and
+Windows with Python 3.12 to 3.15. Prefix commands with `uv run`, or activate `.venv`.
+[`docs/ENVIRONMENT.md`](docs/ENVIRONMENT.md) covers upgrades, tests and the optional localization
+environment. Age and gender estimation (`--mode ag`) downloads its model files on first use.
 
 **Output location.** Every module writes to `analysis_results/<video_name>/`. Set the
 environment variable `PEDX_RESULTS_ROOT` to send a run elsewhere (the JAAD benchmark in
@@ -33,6 +31,10 @@ Preview dependencies without loading models, or retry only verified unfinished s
 python main.py --mode single_all --source_video_path VIDEO --plan
 python main.py --mode single_all --source_video_path VIDEO --resume-failed
 ```
+
+Independent stages run at the same time, up to four on machines with at least 16 CPU threads.
+Set `--workers N` or `PEDX_PIPELINE_WORKERS` to change this. Use 1 on a GPU with less than about
+12 GB of memory. The number of workers does not change the outputs.
 
 `modules/pipeline.py` owns the dependency graph. Each video has a durable
 `[A0]run_manifest.json` with its run ID, configuration, stage outcomes, timing,
@@ -434,16 +436,9 @@ PedX runs it as a **subprocess** (`python -m monocular_osm.cli`, never imported)
 CV/geo pipeline stays in its own process. The interpreter is resolved from `--osm_python`, then
 `$OSM_LOCALIZATION_PYTHON`, then PedX's own interpreter when `monocular_osm` is importable there.
 
-It is an **optional** dependency, deliberately kept out of the core `requirements.txt` because
-its stack (osmnx, open3d, geopandas, pycolmap, …) is heavy and most runs never localize. Install
-it only when you need it — easiest into PedX's own venv, so no separate interpreter is required:
-
-```bash
-pip install -r requirements-localize.txt
-#   which is:  pip install "git+https://github.com/M-Colley/Monocular-OSM-Localization.git@0.1.1"
-#   (once on PyPI:  pip install monocular-osm-localization)
-# ffmpeg must also be on PATH
-```
+Its stack (osmnx, open3d, geopandas, pycolmap) is large and most runs never localize, so it gets
+its own environment. [`docs/ENVIRONMENT.md`](docs/ENVIRONMENT.md) has the commands. `ffmpeg` must
+be on `PATH`.
 
 > ### ⚠️ Set `MLY_TOKEN` — it is the single biggest accuracy lever
 >

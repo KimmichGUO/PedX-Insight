@@ -35,10 +35,14 @@ modules/localization/localize.py   video→lat/lon via the `monocular_osm` pip p
 modules/scene_seg/scene_seg.py     [E10] Mask2Former/Vistas segmentation (`--mode scene_seg`; also a by-product of crosswalk)
 modules/crosswalk/crosswalk_seg.py [E7] crosswalk from segmentation (replaced the invalid YOLO crosswalk.py)
 modules/paths.py            RESULTS_ROOT (env PEDX_RESULTS_ROOT, default analysis_results)
+modules/pipeline.py         stage graph, concurrent execution, manifests, resume
+modules/detection.py        inference settings every Ultralytics call must pass
+modules/frames.py           sampled and indexed frame access (use instead of read loops or seeks)
+modules/light_state.py      observed traffic-light state (unseen is unknown, never the last colour)
 modules/provenance.py       [A0] per-mode provenance (git sha, weights digest, packages)
 modules/completeness.py     shared "is this folder fully analysed" gate for both aggregators
 modules/mapping_utils.py    shared city join to mapping.csv (normalised names, 0-as-missing)
-modules/stats_utils.py      cluster bootstrap CIs, BH-FDR, city-level collapse, age bands
+modules/stats_utils.py      cluster-robust CIs, BH-FDR, city-level collapse, age bands
 statistics_inferential.py   variance partition + adjusted associations (statsmodels)
 validation/                 JAAD ground-truth benchmark of the detectors (see validation/README.md)
 tests/                      pytest suite (plain asserts; also runnable as scripts)
@@ -73,25 +77,36 @@ summary_data/               aggregated outputs (TRACKED: the published dataset's
   (`python modules/sidewalk/sidewalk_detect.py …`) because of SGDepth's relative imports; it needs
   external weights (see README link).
 
-## Dependency policy (IMPORTANT — decided July 2026)
+## Pipeline execution
 
-`requirements.txt` is pinned to the **newest** releases, **numpy 2.5.x + OpenCV 5.x majors
-included**. To make that installable, **`paddlex` was removed** (Option B):
+`modules/pipeline.py` runs up to `--workers` stages at the same time (`PEDX_PIPELINE_WORKERS`,
+default up to 4). Rules that follow from this:
 
-- paddlex 3.7.2 has a **core** cap `numpy<2.4` and its extras pin
-  `opencv-contrib-python==4.10.0.84`. With the newest numpy/OpenCV, `pip install -r
-  requirements.txt` is `ResolutionImpossible`. Removing paddlex resolves it cleanly.
-- **Age/gender was reimplemented without paddlex (2026-07-16):** OpenCV YuNet face detection
-  + InsightFace `genderage.onnx` via `cv2.dnn` (weights auto-download, <2 MB). Do **not** add
-  paddlex back to `requirements.txt`: it would re-cap numpy/OpenCV and break the install.
-- `statsmodels` (stats scripts), `transformers` (`scene_seg`) and `scikit-learn` (JAAD parser)
-  are core requirements. Known local-env damage (not a requirements problem): statsmodels'
-  pip metadata reports version `None`, torchaudio is built for a different CUDA than torch
-  (scene_seg hides it before importing transformers), and site-packages holds leftover
-  `~orch`/`~ransformers` partial installs. Verify installs in a fresh venv.
-- When bumping deps, re-run a resolver check: `python -m pip install --dry-run -r requirements.txt`
-  (or a focused subset) and watch for `ResolutionImpossible`. `paddlex` and `ultralytics` export
-  extras are the usual sources of `numpy<2` caps.
+- Declare every file a stage reads through its prerequisites in `STAGES`. An undeclared input is a
+  race; `test_every_stage_declares_the_files_it_reads` checks it.
+- Add a mode that decodes the video to `VIDEO_MODES`.
+- Serialise read-modify-write on a file that several stages share with `file_lock`, and write JSON
+  with `atomic_json`. Windows refuses to replace a file that another process holds open.
+- The parent process writes `[A0]provenance.csv` and the manifest. Stages do not.
+
+## Dependency policy
+
+`pyproject.toml` declares the dependencies, `uv.lock` pins them by hash. Target the newest releases.
+
+- Upgrade with `uv lock --upgrade`, then run the tests on Python 3.12 and 3.15.
+- `tests/test_weights.py` loads every checkpoint. CI has no weights and skips it, so run it locally
+  after each upgrade. PyTorch 2.16 stopped reading the SGDepth format by default.
+- Ultralytics changes prediction defaults between releases without a major version. Every inference
+  call passes `NMS` from `modules/detection.py`. After upgrading `torch`, `ultralytics`,
+  `transformers` or `opencv-python`, compare detector outputs on the same video with the old
+  environment before merging.
+- OpenCV 5.1 applies the colour matrix and transfer curve that a video declares. OpenCV 5.0 decoded
+  every BT.709 video (most of YouTube) with the BT.601 matrix, a mean error of 8 grey levels. Results
+  from the two versions are therefore not pixel-comparable. JAAD clips carry no colour tags and
+  decode identically. Downloads request SDR, because HDR shifts brightness by about 20 levels.
+- Only `opencv-python` may provide `cv2`. Never add `paddlex`: it caps `numpy<2.4`.
+- Recreate a damaged environment instead of repairing it. `scripts/check_environment.py --imports
+  --strict` reports drift.
 
 ## Localization (`--mode localize`)
 
@@ -99,8 +114,8 @@ Wraps the [Monocular-OSM-Localization](https://github.com/M-Colley/Monocular-OSM
 tool (video + city → lat/lon on OpenStreetMap), now a pip package (distribution
 `monocular-osm-localization`, import name `monocular_osm`). Code: `modules/localization/localize.py`.
 
-- The tool is an **optional** dependency, kept out of the core `requirements.txt` (heavy
-  osmnx/open3d/pycolmap/… stack); install via `pip install -r requirements-localize.txt`. It is
+- The tool is an **optional** dependency with its own environment (heavy osmnx/open3d/pycolmap
+  stack); see `docs/ENVIRONMENT.md`. It is
   **never imported** — always run as a **subprocess** via `python -m monocular_osm.cli` (≡ the
   `osm-localize` console script) so its heavy stack stays out of PedX's process. The interpreter
   is resolved: `--osm_python` → `$OSM_LOCALIZATION_PYTHON` → PedX's own interpreter when
@@ -164,10 +179,12 @@ evidence rule, completeness gate, `'1.0'` flag tokens, city join, NA cluster ids
   CSVs; adding columns is safe, renaming is not (coordinate with whoever owns PedX-Visualizer).
 - **Statistics rules** (see the docstrings of `statistics_with_pdf_save.py` and
   `modules/stats_utils.py`): rows are clustered in cities, so publish n, number of cities and
-  a cluster-bootstrap CI with every rate and blank under-powered cells; NA is not 0 (never
-  listwise-delete on one metric to compute another); weight cities equally across cities;
-  never mix measured values with the imported city constants (`crossing_time`/`crossing_speed`
-  come from an external study); correlate city-level covariates on one row per city.
+  a cluster-robust CI with t(cities - 1) quantiles with every rate, and blank under-powered
+  cells; NA is not 0 (never listwise-delete on one metric to compute another); weight cities
+  equally across cities; never mix measured values with the imported city constants (`crossing_time`/`crossing_speed`
+  come from an external study); correlate city-level covariates on one row per city and
+  country-level covariates on one row per country; adjust p-values only within the pairs that
+  contain a PedX metric.
 - pandas 3: `str + NA` is NA (fillna before building ids), `.values` can be read-only under
   copy-on-write, and an int column gains NA -> float -> `'1.0'` in CSVs (use `Int64`).
 - **The crosswalk detector was invalid and has been replaced (2026-10-16).** The old YOLO
@@ -190,6 +207,17 @@ evidence rule, completeness gate, `'1.0'` flag tokens, city join, NA cluster ids
   age are at the majority-class baseline, `[C3]` finds only ~56% of crossing pedestrians (counts
   are lower bounds; ~40% of pedestrians are split over >= 2 track ids), and JAAD's `traffic_light`
   label is not a visibility label.
+- **Unknown is a value of its own.** Detectors leave a cell blank where they had no sample, and
+  consumers must not read that as "absent" or "no": `[C5]ran_red_light` is True, False or blank
+  (`n_light_readings`, `light_coverage` give the evidence), `[P12]` looking needs `n_pre_frames`,
+  blank `[E6]`/`[E1]` rows were never decoded, and `avg_road_width` or `avg_vehicle_total` of -1
+  means not observed.
+- **Road width in metres is always blank.** The image method recovers neither a synthetic 7 m nor a
+  5 m road. `[E5]` keeps the width in warped-image pixels, which is not comparable between videos.
+- **`[P3]` waiting time and `[C5]` red-light running have no ground truth.** They stay
+  `experimental` in the metric policy and out of published tables until someone labels them.
+- **`[E7]` files without a run manifest are `invalid_legacy`**, even those that the segmentation
+  model wrote between 2026-10-16 and 2026-10-28, because nothing records which model made them.
 - **City attribution is unverified.** The crawler files a video under the city it searched
   for; titles show some do not depict that city (e.g. Paris2 "How does a blind girl cross the
   road in the UK?", NewYork3 a campaign video). Localization (`--mode localize`) or a manual

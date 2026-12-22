@@ -19,7 +19,7 @@ Inputs (all per-video CSVs, no video required):
 Output ``[P10]signal_timing.csv`` (one row per crossed track):
   track_id, t_start_s, nearest_transition, delta_start_s, anticipatory,
   startup_latency_s, red_exposure_s, n_transitions_in_video,
-  phase_convention, light_available
+  phase_convention, light_available, light_coverage
 
 Documented caveats:
 * [C3] ``started_frame`` is built from 1 Hz [B1] samples, so start times are
@@ -27,10 +27,13 @@ Documented caveats:
 * [E2] ``main_light_color`` tracks the LARGEST detected signal head, which is
   usually the VEHICLE signal. The pedestrian-favorable phase is therefore
   vehicle-red; this is recorded per row in ``phase_convention``.
-* 'None' / missing [E2] samples are forward-filled (last known real color
-  holds until contradicted), matching the bisect pattern in run_redlight.py.
+* A 'None' [E2] sample makes the state unknown (modules/light_state.py). Only a
+  single-sample gap between two samples of the same color is bridged.
 * Transitions are only accepted when BOTH adjacent states are sustained for
-  at least ``MIN_SUSTAIN_S`` seconds; one-sample flickers are rejected.
+  at least ``MIN_SUSTAIN_S`` seconds, and when at most ``MAX_GAP_SAMPLES`` sampling
+  intervals other than yellow separate them.
+* ``light_coverage`` is the share of the crossing window with an observed light.
+  ``red_exposure_s`` is NaN when it is below ``MIN_COVERAGE``.
 """
 
 import math
@@ -38,6 +41,8 @@ import os
 
 import numpy as np
 import pandas as pd
+
+from modules.light_state import light_samples, observed_segments, overlap
 from modules.paths import RESULTS_ROOT
 
 OUTPUT_COLUMNS = [
@@ -51,14 +56,18 @@ OUTPUT_COLUMNS = [
     "n_transitions_in_video",
     "phase_convention",
     "light_available",
+    "light_coverage",
 ]
 
 PHASE_CONVENTION = "main_light=vehicle;ped_go=vehicle_red"
-REAL_COLORS = ("red", "green", "yellow")
 
 # A phase state must hold at least this long on both sides of a change for the
 # change to count as a real transition (flicker rejection).
 MIN_SUSTAIN_S = 3.0
+# Largest unobserved or rejected time between two phases of one transition.
+MAX_GAP_SAMPLES = 2
+# Share of the crossing window that must be observed to report exposure.
+MIN_COVERAGE = 0.5
 
 # Accept a transition as "nearest" only when delta = t_start - t_transition
 # falls inside this window (seconds).
@@ -96,85 +105,31 @@ def _to_float(value):
     return f
 
 
-def extract_color_samples(e2_df, fps):
-    """[E2] dataframe -> sorted list of (time_s, color) for real colors only.
-
-    Rows whose main_light_color is not in {red, green, yellow} (e.g. 'None',
-    NaN) are dropped, which forward-fills the last real color through gaps.
-    """
-    if e2_df is None or len(e2_df) == 0:
-        return []
-    if "frame_id" not in e2_df.columns or "main_light_color" not in e2_df.columns:
-        return []
-    samples = []
-    for frame, color in zip(e2_df["frame_id"], e2_df["main_light_color"]):
-        try:
-            f = int(frame)
-        except (TypeError, ValueError):
-            continue
-        c = str(color).strip().lower()
-        if c in REAL_COLORS:
-            samples.append((f / float(fps), c))
-    samples.sort(key=lambda s: s[0])
-    return samples
+def observed_phases(e2_df, fps):
+    """[E2] dataframe -> (observed spans in seconds, sampling interval in seconds)."""
+    samples = light_samples(e2_df)
+    spans = [(a / fps, b / fps, color)
+             for a, b, color in observed_segments(samples, bridge_samples=1)]
+    frames = [frame for frame, _ in samples]
+    step = float(np.median(np.diff(frames))) if len(frames) > 1 else 1.0
+    return spans, step / fps
 
 
-def build_sustained_segments(samples, min_sustain_s=MIN_SUSTAIN_S, end_time_s=None):
-    """Turn color samples into sustained phase segments and valid transitions.
+def build_sustained_segments(spans, step_s, min_sustain_s=MIN_SUSTAIN_S):
+    """Turn observed spans into sustained phases and valid transitions.
 
-    samples : sorted list of (time_s, color) with real colors only.
     Returns (segments, transitions):
-      segments    : list of [t_start_s, t_end_s, color] sustained states,
-                    time-ordered, adjacent entries have different colors;
-      transitions : list of (t_s, from_color, to_color); t_s is the first
-                    sample time of the new sustained state.
-
-    A raw run's duration is measured until the next run starts (state holds
-    until contradicted); the last run extends to ``end_time_s`` (default: last
-    sample time + median sampling interval). Runs shorter than
-    ``min_sustain_s`` are rejected as flicker; adjacent surviving runs of the
-    same color are merged, so a one-sample blip inside a long phase produces
-    no transition at all.
+      segments    : the spans lasting at least ``min_sustain_s`` (shorter ones are
+                    flicker); no span is extended past its observed end;
+      transitions : list of (t_s, from_color, to_color); t_s is the start of the
+                    new phase.
     """
-    if not samples:
-        return [], []
-
-    # Raw runs of consecutive identical colors.
-    runs = []  # [start_time, color]
-    for t, c in samples:
-        if not runs or runs[-1][1] != c:
-            runs.append([t, c])
-
-    last_t = samples[-1][0]
-    if end_time_s is None or end_time_s < last_t:
-        if len(samples) > 1:
-            intervals = [b[0] - a[0] for a, b in zip(samples, samples[1:]) if b[0] > a[0]]
-            step = float(np.median(intervals)) if intervals else 1.0
-        else:
-            step = 1.0
-        end_time_s = last_t + step
-
-    # Bound each run: it holds until the next run starts.
-    bounded = []
-    for i, (t, c) in enumerate(runs):
-        t_next = runs[i + 1][0] if i + 1 < len(runs) else end_time_s
-        bounded.append((t, t_next, c))
-
-    # Flicker rejection: keep only sustained runs.
-    sustained = [seg for seg in bounded if (seg[1] - seg[0]) >= min_sustain_s]
-
-    # Merge adjacent same-color survivors (e.g. green | flicker | green).
-    merged = []
-    for t0, t1, c in sustained:
-        if merged and merged[-1][2] == c:
-            merged[-1][1] = t1
-        else:
-            merged.append([t0, t1, c])
-
-    segments = [list(m) for m in merged]
+    segments = [s for s in spans if s[1] - s[0] >= min_sustain_s - 1e-9]
     transitions = []
     for a, b in zip(segments, segments[1:]):
-        transitions.append((b[0], a[2], b[2]))
+        gap = b[0] - a[1] - overlap(spans, a[1], b[0], "yellow")
+        if a[2] != b[2] and gap <= MAX_GAP_SAMPLES * step_s + 1e-9:
+            transitions.append((b[0], a[2], b[2]))
     return segments, transitions
 
 
@@ -190,15 +145,18 @@ def _nearest_transition(t_start_s, transitions,
     return best
 
 
-def _red_exposure_s(t_start_s, t_end_s, segments):
-    """Seconds of [t_start, t_end] overlapping sustained vehicle-GREEN phases."""
+def _exposure(t_start_s, t_end_s, spans, segments):
+    """(seconds of sustained vehicle GREEN in the window, observed share of it)."""
+    nan = float("nan")
     if math.isnan(t_start_s) or math.isnan(t_end_s) or t_end_s < t_start_s:
-        return float("nan")
-    total = 0.0
-    for s0, s1, color in segments:
-        if color == "green":
-            total += max(0.0, min(t_end_s, s1) - max(t_start_s, s0))
-    return total
+        return nan, nan
+    if t_end_s == t_start_s:
+        coverage = float(any(a <= t_start_s < b for a, b, _ in spans))
+    else:
+        coverage = overlap(spans, t_start_s, t_end_s) / (t_end_s - t_start_s)
+    if not segments or coverage < MIN_COVERAGE:
+        return nan, coverage
+    return float(overlap(segments, t_start_s, t_end_s, "green")), coverage
 
 
 def compute_signal_timing_rows(crossing_df, e2_df, fps,
@@ -206,9 +164,9 @@ def compute_signal_timing_rows(crossing_df, e2_df, fps,
                                delta_min_s=DELTA_MIN_S,
                                delta_max_s=DELTA_MAX_S):
     """Pure core: [C3] + [E2] dataframes -> list of output-row dicts."""
-    samples = extract_color_samples(e2_df, fps)
-    light_available = len(samples) > 0
-    segments, transitions = build_sustained_segments(samples, min_sustain_s)
+    spans, step_s = observed_phases(e2_df, fps)
+    light_available = len(spans) > 0
+    segments, transitions = build_sustained_segments(spans, step_s, min_sustain_s)
     n_transitions = len(transitions)
 
     rows = []
@@ -237,16 +195,13 @@ def compute_signal_timing_rows(crossing_df, e2_df, fps,
             best = _nearest_transition(t_start, transitions, delta_min_s, delta_max_s)
             if best is not None:
                 delta_start, from_c, to_c = best
-                nearest_label = "{}_to_{}".format(from_c, to_c)
+                nearest_label = f"{from_c}_to_{to_c}"
                 ped_favorable = (to_c == "red")  # vehicle red == pedestrian go
                 anticipatory = bool(ped_favorable and delta_start < 0)
                 if ped_favorable and delta_start >= 0:
                     startup_latency = delta_start
 
-        red_exposure = (
-            _red_exposure_s(t_start, t_end, segments)
-            if (segments and not math.isnan(t_start)) else float("nan")
-        )
+        red_exposure, coverage = _exposure(t_start, t_end, spans, segments)
 
         rows.append({
             "track_id": track_id,
@@ -259,6 +214,7 @@ def compute_signal_timing_rows(crossing_df, e2_df, fps,
             "n_transitions_in_video": n_transitions,
             "phase_convention": PHASE_CONVENTION,
             "light_available": light_available,
+            "light_coverage": round(coverage, 3),
         })
     return rows
 

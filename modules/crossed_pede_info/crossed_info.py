@@ -1,6 +1,21 @@
 import os
+
 import pandas as pd
+
 from modules.paths import RESULTS_ROOT
+
+
+def _seen_share_flags(rows, items, threshold=0.2):
+    """1 when an item appears in at least `threshold` of the samples that were analysed.
+
+    'None' (read back as NA) when the track has no analysed sample for the item.
+    """
+    flags = {}
+    for item in items:
+        share = pd.to_numeric(rows[item], errors='coerce').mean() if item in rows else float('nan')
+        flags[item] = 'None' if pd.isna(share) else int(share >= threshold)
+    return flags
+
 
 def extract_pedestrian_info(
     video_path,
@@ -68,7 +83,7 @@ def extract_pedestrian_info(
         'track_id', 'crossed', 'nearby_count_beginning', 'nearby_count_whole',
         'risky_crossing', 'run_red_light', 'crosswalk_use_or_not',
         'gender', 'age', 'phone_using',
-        'walking_speed_mps', 'crossing_speed_mps', 'decision_delay_s',
+        'walking_speed_mps', 'crossing_speed_mps', 'decision_delay_s', 'speed_reliable',
         *belongings_cols,
         *clothing_cols
     ]
@@ -94,18 +109,10 @@ def extract_pedestrian_info(
         nearby_all = nearby_row['nearby_all'].values[0] if not nearby_row.empty else 'None'
 
         belongings_person = belongings_df[belongings_df['track_id'] == pid] if not belongings_df.empty else pd.DataFrame()
-        belongings_result = {item: 0 for item in belongings_cols} if belongings_person.empty else {}
-        if not belongings_person.empty:
-            for item in belongings_cols:
-                proportion = belongings_person[item].sum() / len(belongings_person)
-                belongings_result[item] = 1 if proportion >= 0.2 else 0
+        belongings_result = _seen_share_flags(belongings_person, belongings_cols)
 
         clothing_person = clothing_df[clothing_df['track_id'] == pid] if not clothing_df.empty else pd.DataFrame()
-        clothing_result = {item: 0 for item in clothing_cols} if clothing_person.empty else {}
-        if not clothing_person.empty:
-            for item in clothing_cols:
-                proportion = clothing_person[item].sum() / len(clothing_person)
-                clothing_result[item] = 1 if proportion >= 0.2 else 0
+        clothing_result = _seen_share_flags(clothing_person, clothing_cols)
 
         phone_person = phone_usage_df[phone_usage_df['track_id'] == pid] if not phone_usage_df.empty else pd.DataFrame()
         if not phone_person.empty:
@@ -130,8 +137,8 @@ def extract_pedestrian_info(
             risky_or_not = 'None'
 
         runred_row = run_redlight_df[run_redlight_df['track_id'] == pid] if not run_redlight_df.empty else pd.DataFrame()
-        if not runred_row.empty:
-            runred = 1 if str(runred_row['ran_red_light'].values[0]).lower() in ["true", "1"] else 0
+        if not runred_row.empty and pd.notna(runred_row['ran_red_light'].values[0]):
+            runred = 1 if str(runred_row['ran_red_light'].values[0]).lower() in ["true", "1", "1.0"] else 0
         else:
             runred = 'None'
 
@@ -142,7 +149,8 @@ def extract_pedestrian_info(
             cwuse = 'None'
 
         speed_row = speed_df[speed_df['track_id'] == pid] if not speed_df.empty else pd.DataFrame()
-        def _sp(col):
+
+        def _sp(col, speed_row=speed_row):
             return speed_row[col].values[0] if (not speed_row.empty and col in speed_row.columns) else 'None'
 
         final_row = {
@@ -159,6 +167,7 @@ def extract_pedestrian_info(
             'walking_speed_mps': _sp('walking_speed_mps'),
             'crossing_speed_mps': _sp('crossing_speed_mps'),
             'decision_delay_s': _sp('decision_delay_s'),
+            'speed_reliable': _sp('reliable'),
             **belongings_result,
             **clothing_result
         }

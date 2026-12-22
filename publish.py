@@ -1,10 +1,10 @@
 """Prepare a validated release, then publish it in one database transaction."""
 import argparse
 import os
-from pathlib import Path
 import subprocess
 import sys
 import uuid
+from pathlib import Path
 
 
 def main():

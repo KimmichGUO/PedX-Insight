@@ -2,15 +2,15 @@
 import argparse
 import csv
 import json
-from pathlib import Path
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
-from scripts import reanalyze_archive as worker
 from modules import completeness, pipeline
+from scripts import reanalyze_archive as worker
 
 
 def row(link="ULl8s4qydrk", **extra):
@@ -30,6 +30,12 @@ def arguments(tmp_path, rows=None, **extra):
     return argparse.Namespace(queue=queue, work_root=tmp_path / "work", python=sys.executable,
         osm_python=sys.executable, cookies=cookies, ffprobe="ffprobe", limit=0, video_id=None,
         clip_seconds=None, prepare_only=False, device="cpu", gpu_index=0, gpu_wait_seconds=0, **extra)
+
+
+@pytest.fixture(autouse=True)
+def enough_disk(monkeypatch):
+    """The free space of the test machine must not decide the result."""
+    monkeypatch.setattr(worker.shutil, "disk_usage", lambda path: argparse.Namespace(free=1 << 40))
 
 
 @pytest.fixture

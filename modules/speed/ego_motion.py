@@ -18,13 +18,17 @@ video is unavailable, an empty file is written and consumers assume a static cam
 """
 
 import os
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
 import pandas as pd
+
 from modules.paths import RESULTS_ROOT
 
 try:
     import cv2
-except Exception:                      # pragma: no cover
+except Exception:  # pragma: no cover
     cv2 = None
 
 OUTPUT_COLUMNS = ["frame_id", "timestamp", "cam_x", "cam_y", "step_px", "n_bg_points"]
@@ -38,14 +42,15 @@ def estimate_step(prev_gray, cur_gray, boxes, min_points=8, pad_frac=0.12):
         return 0.0, 0.0, 0
     h, w = prev_gray.shape[:2]
     mask = np.full((h, w), 255, dtype=np.uint8)
-    for (x1, y1, x2, y2) in boxes:
+    for x1, y1, x2, y2 in boxes:
         pw, ph = (x2 - x1), (y2 - y1)
-        mx1 = max(0, int(x1 - pw * pad_frac)); my1 = max(0, int(y1 - ph * pad_frac))
-        mx2 = min(w, int(x2 + pw * pad_frac)); my2 = min(h, int(y2 + ph * pad_frac))
-        mask[my1:my2, mx1:mx2] = 0        # exclude pedestrian regions from the background
+        mx1 = max(0, int(x1 - pw * pad_frac))
+        my1 = max(0, int(y1 - ph * pad_frac))
+        mx2 = min(w, int(x2 + pw * pad_frac))
+        my2 = min(h, int(y2 + ph * pad_frac))
+        mask[my1:my2, mx1:mx2] = 0  # exclude pedestrian regions from the background
 
-    p0 = cv2.goodFeaturesToTrack(prev_gray, maxCorners=200, qualityLevel=0.01,
-                                 minDistance=8, mask=mask)
+    p0 = cv2.goodFeaturesToTrack(prev_gray, maxCorners=200, qualityLevel=0.01, minDistance=8, mask=mask)
     if p0 is None or len(p0) < min_points:
         return 0.0, 0.0, 0
     p1, st, _ = cv2.calcOpticalFlowPyrLK(prev_gray, cur_gray, p0.astype(np.float32), None)
@@ -58,8 +63,7 @@ def estimate_step(prev_gray, cur_gray, boxes, min_points=8, pad_frac=0.12):
     return float(np.median(disp[:, 0])), float(np.median(disp[:, 1])), int(good.sum())
 
 
-def run_ego_motion(video_path, dense_csv=None, output_csv=None, moving_threshold_px=1.0,
-                   sample_fps=15.0):
+def run_ego_motion(video_path, dense_csv=None, output_csv=None, moving_threshold_px=1.0, sample_fps=15.0):
     video_name = os.path.splitext(os.path.basename(video_path))[0]
     output_dir = os.path.join(RESULTS_ROOT, video_name)
     os.makedirs(output_dir, exist_ok=True)
@@ -72,12 +76,16 @@ def run_ego_motion(video_path, dense_csv=None, output_csv=None, moving_threshold
         pd.DataFrame(rows, columns=OUTPUT_COLUMNS).to_csv(output_csv, index=False)
 
     if cv2 is None:
-        _write([]); print("[ego] OpenCV unavailable; wrote empty ego-motion."); return output_csv
+        _write([])
+        print("[ego] OpenCV unavailable; wrote empty ego-motion.")
+        return output_csv
 
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
-        cap.release(); _write([])
-        print(f"[ego] Video unavailable ({video_path}); assuming static camera."); return output_csv
+        cap.release()
+        _write([])
+        print(f"[ego] Video unavailable ({video_path}); assuming static camera.")
+        return output_csv
 
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     if fps <= 0:
@@ -103,37 +111,64 @@ def run_ego_motion(video_path, dense_csv=None, output_csv=None, moving_threshold
     prev_gray = None
     frame_id = 0
     steps = []
-    while cap.isOpened():
-        # grab() skips the decode for frames outside the sampling grid.
-        if not cap.grab():
-            break
-        frame_id += 1
-        if frame_id % stride != 0:
-            continue
-        ok, frame = cap.retrieve()
-        if not ok:
-            continue
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        if prev_gray is not None:
-            dx, dy, n = estimate_step(prev_gray, gray, boxes_by_frame.get(frame_id, []))
-            cam_x += dx; cam_y += dy
-            step = float(np.hypot(dx, dy)); steps.append(step)
-            rows.append({"frame_id": frame_id, "timestamp": round(frame_id / fps, 3),
-                         "cam_x": round(cam_x, 2), "cam_y": round(cam_y, 2),
-                         "step_px": round(step, 3), "n_bg_points": n})
-        prev_gray = gray
+    pending = deque()  # (frame_id, future), oldest first
+    workers = min(8, os.cpu_count() or 1)
+
+    def collect():
+        nonlocal cam_x, cam_y
+        fid, future = pending.popleft()
+        dx, dy, n = future.result()
+        cam_x += dx
+        cam_y += dy
+        step = float(np.hypot(dx, dy))
+        steps.append(step)
+        rows.append(
+            {
+                "frame_id": fid,
+                "timestamp": round(fid / fps, 3),
+                "cam_x": round(cam_x, 2),
+                "cam_y": round(cam_y, 2),
+                "step_px": round(step, 3),
+                "n_bg_points": n,
+            }
+        )
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        while cap.isOpened():
+            # grab() skips the decode for frames outside the sampling grid.
+            if not cap.grab():
+                break
+            frame_id += 1
+            if frame_id % stride != 0:
+                continue
+            ok, frame = cap.retrieve()
+            if not ok:
+                continue
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            if prev_gray is not None:
+                pending.append(
+                    (frame_id, pool.submit(estimate_step, prev_gray, gray, boxes_by_frame.get(frame_id, [])))
+                )
+                if len(pending) >= 3 * workers:  # bound the frames held in memory
+                    collect()
+            prev_gray = gray
+        while pending:
+            collect()
     cap.release()
 
     _write(rows)
     med = float(np.median(steps)) if steps else float("nan")
     moving = bool(steps) and med >= moving_threshold_px
-    print(f"[ego] {len(rows)} steps @ ~{fps/stride:.1f} Hz, median step="
-          f"{med:.2f}px -> camera {'MOVING' if moving else 'static'}. Saved to {output_csv}")
+    print(
+        f"[ego] {len(rows)} steps @ ~{fps / stride:.1f} Hz, median step="
+        f"{med:.2f}px -> camera {'MOVING' if moving else 'static'}. Saved to {output_csv}"
+    )
     return output_csv
 
 
 if __name__ == "__main__":
     import argparse
+
     ap = argparse.ArgumentParser(description="Camera ego-motion estimation ([B3]).")
     ap.add_argument("--source_video_path", required=True)
     args = ap.parse_args()

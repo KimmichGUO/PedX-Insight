@@ -39,9 +39,10 @@ REPO = Path(__file__).resolve().parents[2]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-from validation.jaad import gt as G  # noqa: E402
-from validation.jaad import score as S  # noqa: E402
-from validation.jaad.run_pedx import DEFAULT_RESULTS_ROOT  # noqa: E402
+from modules.quality import _segmented_crosswalk
+from validation.jaad import gt as G
+from validation.jaad import score as S
+from validation.jaad.run_pedx import DEFAULT_RESULTS_ROOT
 
 DEFAULT_GT_DIR = os.path.join(os.path.dirname(DEFAULT_RESULTS_ROOT.rstrip("/\\")), "jaad_gt")
 DEFAULT_OUT = REPO / "validation" / "results"
@@ -89,10 +90,10 @@ def get(m, task, metric):
 
 
 def positives(row):
-    """Approximate number of positive units behind a binary metric (n * prevalence)."""
-    if row is None or pd.isna(row.get("base_rate")):
+    """Number of positive units behind a binary metric (NaN for other metrics)."""
+    if row is None or pd.isna(row.get("n_pos")):
         return float("nan")
-    return float(row["n"]) * float(row["base_rate"])
+    return float(row["n_pos"])
 
 
 def _entry(module, verdict, evidence, scope=""):
@@ -158,7 +159,8 @@ def _note(state, ev):
     return ev
 
 
-def verdicts(m):
+def verdicts(m, e7_segmented=False):
+    """e7_segmented: the scored [E7] files come from the segmentation detector."""
     out = []
 
     def add(module, state, ev, scope="", on_pass=USABLE, on_fail=NOT_USABLE):
@@ -230,7 +232,10 @@ def verdicts(m):
         else:
             add(label, s_f1, ev)
 
-    crosswalk_entry("[E7] crosswalk as shipped (class 0)", "E7", "d_crosswalk_X7cls0_conf")
+    if e7_segmented:
+        crosswalk_entry("[E7] crosswalk (segmentation)", "E7", "d_crosswalk_E7_frame")
+    else:
+        crosswalk_entry("[E7] crosswalk as shipped (class 0)", "E7", "d_crosswalk_X7cls0_conf")
     crosswalk_entry("[E7] crosswalk, same weights, class 4 (COUNTERFACTUAL)", "X7cls4",
                     "d_crosswalk_X7cls4_conf")
     crosswalk_entry("[E10] scene_seg crosswalk (Mask2Former / Vistas)", "E10", "d_crosswalk_E10_frac")
@@ -417,7 +422,7 @@ def write_report(out_dir, m, cms, details, clips, gt, results_root, interval, ve
     lines = []
     A = lines.append
     A("# JAAD validation of PedX detectors\n")
-    A(f"Generated {dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%d %H:%M UTC')} by "
+    A(f"Generated {dt.datetime.now(dt.UTC).strftime('%Y-%m-%d %H:%M UTC')} by "
       "`python -m validation.jaad.report`.\n")
     A("## Protocol\n")
     A(f"- Data: JAAD (Joint Attention in Autonomous Driving; Rasouli, Kotseruba, Tsotsos), "
@@ -534,13 +539,18 @@ def main():
     if 0 < len(clips_st) < len(clips):
         m_st, _, _ = S.score_all(gt, runs, clips_st, args.interval)
         m_st.to_csv(os.path.join(args.out, "jaad_metrics_street.csv"), index=False)
+    segmented = {_segmented_crosswalk(os.path.join(args.results_root, c)) for c in clips if runs.has(c, "E7")}
+    if len(segmented) > 1:
+        raise SystemExit("[E7] outputs mix the old and the segmentation detector; rerun --mode crosswalk")
+    result = verdicts(m, e7_segmented=segmented == {True})
     write_report(args.out, m, cms, details, clips, gt, args.results_root, args.interval,
-                 verdicts(m), len(requested), m_st, len(clips_st))
+                 result, len(requested), m_st, len(clips_st))
     print(f"wrote {args.out}/jaad_metrics.csv, {len(cms)} confusion matrices, JAAD_REPORT.md")
-    for v in verdicts(m):
+    for v in result:
         print(f"  {v['module']:<55} {v['verdict']}")
     return 0
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(errors="backslashreplace")
     sys.exit(main())

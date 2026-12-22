@@ -37,11 +37,25 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import linear_sum_assignment
 from scipy.stats import spearmanr
-from sklearn.metrics import (average_precision_score, cohen_kappa_score, confusion_matrix,
-                             precision_recall_curve, roc_auc_score)
+from sklearn.metrics import (
+    average_precision_score,
+    cohen_kappa_score,
+    precision_recall_curve,
+    roc_auc_score,
+)
 
-N_BOOT = 2000
-SEED = 20261010
+from validation.jaad.boot import (
+    N_BOOT,
+    SEED,
+    boot_ap,
+    boot_auc,
+    boot_binary,
+    boot_binary_delta,
+    boot_kappa,
+    boot_median,
+    boot_ratio,
+    boot_spearman,
+)
 
 FRAME_BASE = {"B1": 1, "B2": 1, "B3": 1, "E9": 1, "C3": 1, "C1": 1, "C5": 1,
               "E1": 0, "E2": 0, "E3": 0, "E6": 0, "E7": 0, "E10": 0, "X7": 0}
@@ -70,8 +84,9 @@ AGE_LABELS = ["child", "young", "adult", "senior"]
 # Signs that [C1] risky_crossing.py treats as protective: imported, so the benchmark always
 # scores exactly what production uses. (Before 2026-10 the set lacked 'ip' and scored F1 0.02 on
 # JAAD's pedestrian sign; with 'ip' added the same detector scores ~0.7 -- see findings.md.)
-from modules.risky_crossing.risky_crossing import (PROTECTIVE_SIGNS_1 as PED_SIGN_CLASSES_1,  # noqa: E402
-                                                   PROTECTIVE_SIGNS_2 as PED_SIGN_CLASSES_2)
+from modules.risky_crossing.risky_crossing import PROTECTIVE_SIGNS_1 as PED_SIGN_CLASSES_1
+from modules.risky_crossing.risky_crossing import PROTECTIVE_SIGNS_2 as PED_SIGN_CLASSES_2
+
 STOP_SIGN_CLASSES_2 = {"Stop_Sign"}
 HEIGHT_BINS = [0, 50, 100, 200, 1e9]
 HEIGHT_LABELS = ["<50px", "50-100px", "100-200px", ">=200px"]
@@ -164,8 +179,10 @@ def _pair_table(gt, pred):
         pred[["frame", "id", "x1", "y1", "x2", "y2"]], on="frame", suffixes=("_g", "_p"))
     if m.empty:
         return None
-    ix1 = np.maximum(m["x1_g"], m["x1_p"]); iy1 = np.maximum(m["y1_g"], m["y1_p"])
-    ix2 = np.minimum(m["x2_g"], m["x2_p"]); iy2 = np.minimum(m["y2_g"], m["y2_p"])
+    ix1 = np.maximum(m["x1_g"], m["x1_p"])
+    iy1 = np.maximum(m["y1_g"], m["y1_p"])
+    ix2 = np.minimum(m["x2_g"], m["x2_p"])
+    iy2 = np.minimum(m["y2_g"], m["y2_p"])
     inter = (ix2 - ix1).clip(lower=0) * (iy2 - iy1).clip(lower=0)
     ag = (m["x2_g"] - m["x1_g"]).clip(lower=0) * (m["y2_g"] - m["y1_g"]).clip(lower=0)
     ap = (m["x2_p"] - m["x1_p"]).clip(lower=0) * (m["y2_p"] - m["y1_p"]).clip(lower=0)
@@ -226,43 +243,6 @@ def match_tracks(gt, pred, min_mean_iou=MIN_TRACK_MEAN_IOU, min_covis=MIN_TRACK_
 # =============================================================================================
 # statistics
 # =============================================================================================
-
-def cluster_bootstrap(clusters, stat_fn, n_boot=N_BOOT, seed=SEED, alpha=0.05):
-    """(point, lo, hi): percentile CI of stat_fn under resampling of whole clusters.
-
-    clusters: per-row cluster id (array-like). stat_fn(idx) -> float computes the metric
-    on the rows idx (an int array, may contain repeats). Non-finite replicates (e.g. a
-    resample without positives) are dropped.
-    """
-    cl = np.asarray(clusters)
-    n = len(cl)
-    if n == 0:
-        return float("nan"), float("nan"), float("nan")
-    point = _f(stat_fn(np.arange(n)))
-    order = np.argsort(cl, kind="stable")
-    _, starts = np.unique(cl[order], return_index=True)
-    groups = np.split(order, starts[1:])
-    k = len(groups)
-    rng = np.random.default_rng(seed)
-    vals = []
-    for _ in range(n_boot):
-        pick = rng.integers(0, k, k)
-        idx = np.concatenate([groups[i] for i in pick])
-        v = _f(stat_fn(idx))
-        if np.isfinite(v):
-            vals.append(v)
-    if not vals:
-        return point, float("nan"), float("nan")
-    lo, hi = np.percentile(vals, [100 * alpha / 2, 100 * (1 - alpha / 2)])
-    return point, float(lo), float(hi)
-
-
-def _f(v):
-    try:
-        return float(v)
-    except (TypeError, ValueError):
-        return float("nan")
-
 
 def _div(a, b):
     return a / b if b else float("nan")
@@ -365,16 +345,18 @@ def spearman(x, y):
 # =============================================================================================
 
 METRIC_COLUMNS = ["task", "metric", "value", "ci_low", "ci_high", "n", "n_clips",
-                  "base_rate", "note", "n_pos_clips"]
+                  "base_rate", "note", "n_pos_clips", "n_pos"]
 
 
-def mrow(task, metric, ci, n, n_clips, base_rate=float("nan"), note="", n_pos_clips=float("nan")):
+def mrow(task, metric, ci, n, n_clips, base_rate=float("nan"), note="", n_pos_clips=float("nan"),
+         n_pos=float("nan")):
     """One metric row. `n_clips` counts clips in the denominator; `n_pos_clips` (binary tasks)
-    counts clips that contain at least one positive -- the verdict gate uses the smaller."""
+    counts clips that contain at least one positive -- the verdict gate uses the smaller.
+    `n_pos` (binary tasks) counts positive units; the verdict gate reads it."""
     v, lo, hi = ci
     return {"task": task, "metric": metric, "value": v, "ci_low": lo, "ci_high": hi,
             "n": int(n), "n_clips": int(n_clips), "base_rate": base_rate, "note": note,
-            "n_pos_clips": n_pos_clips}
+            "n_pos_clips": n_pos_clips, "n_pos": n_pos}
 
 
 def f1_reference(prevalence):
@@ -394,17 +376,14 @@ def binary_rows(task, yt, yp, clusters, metrics=("precision", "recall", "f1"), n
     yt = np.asarray(yt, bool)
     yp = np.asarray(yp, bool)
     cl = np.asarray(clusters)
-    fns = {"precision": precision, "recall": recall, "f1": f1, "accuracy": accuracy,
-           "kappa": lambda a, b: kappa(a, b, labels=[False, True])}
     prev = float(yt.mean()) if len(yt) else float("nan")
     base = {"precision": prev, "recall": prev, "f1": f1_reference(prev),
             "accuracy": majority_share(yt), "kappa": 0.0}
     npc = _pos_clips(yt, cl)
     out = []
     for m in metrics:
-        fn = fns[m]
-        ci = cluster_bootstrap(cl, lambda idx, fn=fn: fn(yt[idx], yp[idx]), n_boot, seed)
-        out.append(mrow(task, m, ci, len(yt), len(set(cl.tolist())), base[m], note, npc))
+        ci = boot_binary(cl, yt, yp, m, n_boot=n_boot, seed=seed)
+        out.append(mrow(task, m, ci, len(yt), len(set(cl.tolist())), base[m], note, npc, int(yt.sum())))
     return out
 
 
@@ -413,8 +392,8 @@ def multiclass_rows(task, yt, yp, clusters, labels, note="", n_boot=N_BOOT, seed
     yp = np.asarray(yp, dtype=object)
     cl = np.asarray(clusters)
     nc = len(set(cl.tolist()))
-    acc = cluster_bootstrap(cl, lambda i: accuracy(yt[i], yp[i]), n_boot, seed)
-    kap = cluster_bootstrap(cl, lambda i: kappa(yt[i], yp[i], labels=labels), n_boot, seed)
+    acc = boot_ratio(cl, yt == yp, n_boot=n_boot, seed=seed)
+    kap = boot_kappa(cl, yt, yp, labels, n_boot=n_boot, seed=seed)
     return [mrow(task, "accuracy", acc, len(yt), nc, majority_share(yt), note),
             mrow(task, "kappa", kap, len(yt), nc, 0.0, note)]
 
@@ -427,23 +406,24 @@ def score_rows(task, yt, score, clusters, note="", n_boot=N_BOOT, seed=SEED, cv=
     nc = len(set(cl.tolist()))
     prev = float(yt.mean()) if len(yt) else float("nan")
     npc = _pos_clips(yt, cl)
-    out = [mrow(task, "roc_auc", cluster_bootstrap(cl, lambda i: safe_auc(yt[i], s[i]), n_boot, seed),
-                len(yt), nc, 0.5, note, npc),
-           mrow(task, "pr_auc", cluster_bootstrap(cl, lambda i: safe_ap(yt[i], s[i]), n_boot, seed),
-                len(yt), nc, prev, note, npc)]
+    n_pos = int(yt.sum())
+    out = [mrow(task, "roc_auc", boot_auc(cl, yt, s, n_boot=n_boot, seed=seed),
+                len(yt), nc, 0.5, note, npc, n_pos),
+           mrow(task, "pr_auc", boot_ap(cl, yt, s, n_boot=n_boot, seed=seed),
+                len(yt), nc, prev, note, npc, n_pos)]
     t, fb, pb, rb = best_f1_threshold(yt, s)
     out.append(mrow(task, "best_f1_threshold", (t, float("nan"), float("nan")), len(yt), nc,
                     float("nan"), "in-sample argmax-F1 threshold on the score"))
     out.append(mrow(task, "f1_at_best_threshold",
-                    cluster_bootstrap(cl, lambda i: f1(yt[i], s[i] >= t), n_boot, seed),
+                    boot_binary(cl, yt, s >= t, "f1", n_boot=n_boot, seed=seed),
                     len(yt), nc, f1_reference(prev), f"in-sample (optimistic); P={pb:.3f} R={rb:.3f}",
-                    npc))
+                    npc, n_pos))
     if cv and nc >= 5:
         yp = cv_threshold_predictions(yt, s, cl)
         out.append(mrow(task, "f1_cv_threshold",
-                        cluster_bootstrap(cl, lambda i: f1(yt[i], yp[i]), n_boot, seed),
+                        boot_binary(cl, yt, yp, "f1", n_boot=n_boot, seed=seed),
                         len(yt), nc, f1_reference(prev), "threshold chosen on other clips (5-fold by clip)",
-                        npc))
+                        npc, n_pos))
     return out
 
 
@@ -514,8 +494,8 @@ def score_weather(gt, runs, clips):
     recs = []
     for c in clips_with(runs, clips, "E1"):
         df = runs.read(c, "E1")
-        if df.empty or "weather_label" not in df.columns:
-            continue
+        if "weather_label" not in df.columns or df["weather_label"].isna().all():
+            continue  # no decodable sample: the clip is unscored
         raw = df["weather_label"].mode().iloc[0]
         recs.append({"clip": c, "jaad": cdf.at[c, "weather"], "pedx_raw": raw,
                      "pedx": WEATHER_MAP.get(raw)})
@@ -547,13 +527,13 @@ def score_daynight(gt, runs, clips):
     recs = []
     for c in clips_with(runs, clips, "E6"):
         df = runs.read(c, "E6")
-        if df.empty or "daytime_label" not in df.columns:
-            continue
+        if "daytime_label" not in df.columns or df["daytime_label"].isna().all():
+            continue  # no decodable sample: the clip is unscored
         raw = df["daytime_label"].mode().iloc[0]
         recs.append({"clip": c, "jaad": cdf.at[c, "day_night"],
                      "jaad_raw": cdf.at[c, "time_of_day_raw"], "pedx_raw": raw,
                      "pedx": DAYTIME_MAP.get(raw), "pedx_alt": DAYTIME_MAP_ALT.get(raw),
-                     "day_frac": float((df["daytime_label"] == "Day").mean())})
+                     "day_frac": float((df["daytime_label"].dropna() == "Day").mean())})
     d = pd.DataFrame(recs, columns=["clip", "jaad", "jaad_raw", "pedx_raw", "pedx",
                                     "pedx_alt", "day_frac"])
     d = d[d["jaad"].notna()]
@@ -607,9 +587,7 @@ def score_traffic_light(gt, runs, clips):
     both = d[yt & yp]
     if not both.empty:
         rows += [mrow(task + "_state", "accuracy",
-                      cluster_bootstrap(both["clip"].to_numpy(),
-                                        lambda i: accuracy(both["jaad"].to_numpy()[i],
-                                                           both["pedx"].to_numpy()[i])),
+                      boot_ratio(both["clip"], both["jaad"] == both["pedx"]),
                       len(both), both["clip"].nunique(), majority_share(both["jaad"]),
                       "frames where both JAAD and PedX see a light; PedX yellow counts wrong")]
     cms["traffic_light"] = cm_frame(d["jaad"], d["pedx"], ["n/a", "red", "green"],
@@ -663,7 +641,7 @@ def score_traffic_light_visible(gt, runs, clips):
     if len(lab_idx):
         rows.append(mrow(
             task + "_label_validity", "labelled_frames_with_no_light_in_view",
-            cluster_bootstrap(cl[lab_idx], lambda i, ix=lab_idx: float((~seg[ix][i]).mean())),
+            boot_ratio(cl[lab_idx], ~seg[lab_idx]),
             len(lab_idx), len(set(cl[lab_idx])), np.nan,
             "share of JAAD traffic_light-labelled frames where [E10] sees no light region"))
 
@@ -672,7 +650,7 @@ def score_traffic_light_visible(gt, runs, clips):
     if len(vi):
         rows.append(mrow(
             task + "_presence", "recall",
-            cluster_bootstrap(cl[vi], lambda i, ix=vi: float(det[ix][i].mean())),
+            boot_ratio(cl[vi], det[vi]),
             len(vi), len(set(cl[vi])), 1.0,
             "frames with a JAAD light label AND a light region in view; [E2] reports any colour"))
         both = vis & det
@@ -681,7 +659,7 @@ def score_traffic_light_visible(gt, runs, clips):
             jt, pt = d["jaad"].to_numpy(), d["pedx"].to_numpy()
             rows.append(mrow(
                 task + "_state", "accuracy",
-                cluster_bootstrap(cl[bi], lambda i, ix=bi: float((jt[ix][i] == pt[ix][i]).mean())),
+                boot_ratio(cl[bi], jt[bi] == pt[bi]),
                 len(bi), len(set(cl[bi])), majority_share(jt[bi]),
                 "colour agreement where [E2] reports a colour on a visible, labelled light"))
     nolight = (~lab) & (~seg)
@@ -689,7 +667,7 @@ def score_traffic_light_visible(gt, runs, clips):
     if len(ni):
         rows.append(mrow(
             task + "_no_light", "false_positive_rate",
-            cluster_bootstrap(cl[ni], lambda i, ix=ni: float(det[ix][i].mean())),
+            boot_ratio(cl[ni], det[ni]),
             len(ni), len(set(cl[ni])), 0.0,
             "[E2] reports a colour although JAAD says n/a and no light region is in view"))
     return rows, {}, d
@@ -700,7 +678,7 @@ def _prevalence_corr(task, g):
     rt, rp = g["rt"].to_numpy(float), g["rp"].to_numpy(float)
     cl = g["clip"].to_numpy()
     return mrow(task, "clip_rate_spearman",
-                cluster_bootstrap(cl, lambda i: spearman(rp[i], rt[i])), len(g), len(g), 0.0,
+                boot_spearman(cl, rp, rt), len(g), len(g), 0.0,
                 "per-clip detected-frame rate vs JAAD labelled-frame rate")
 
 
@@ -754,7 +732,7 @@ def score_crosswalk(gt, runs, clips, interval=1.0):
     """(d) [E7] vs [E10] vs [X7] crosswalk presence against JAAD ped_crossing."""
     task = "d_crosswalk"
     d = crosswalk_table(gt, runs, clips, interval)
-    rows, cms, extra = [], {}, {}
+    rows, cms, _extra = [], {}, {}
     if d.empty:
         return rows, cms, d
     d["jaad"] = d["ped_crossing"].astype(int) == 1
@@ -787,7 +765,7 @@ def score_crosswalk(gt, runs, clips, interval=1.0):
                             note="clip positive if any sampled frame positive")
         rows.append(_prevalence_corr(f"{task}_{name}", g))
         rows.append(mrow(f"{task}_{name}_frame", "pred_positive_rate",
-                         cluster_bootstrap(cl, lambda i, s=sub, c=col: float(s[c].to_numpy()[i].mean())),
+                         boot_ratio(cl, sub[col]),
                          len(sub), len(g), float(sub["jaad"].mean()),
                          "share of sampled frames flagged; base_rate = JAAD share"))
         cms[f"crosswalk_{name}"] = cm_frame(sub["jaad"].map({True: "crossing", False: "none"}),
@@ -818,9 +796,9 @@ def score_crosswalk(gt, runs, clips, interval=1.0):
         a = hh["e7"].astype(bool).to_numpy()
         b = hh["e10_present"].astype(bool).to_numpy()
         cl = hh["clip"].to_numpy()
-        for m, fn in (("f1", f1), ("recall", recall), ("precision", precision)):
+        for m in ("f1", "recall", "precision"):
             rows.append(mrow(task + "_E10_minus_E7", f"delta_{m}",
-                             cluster_bootstrap(cl, lambda i, fn=fn: fn(yt[i], b[i]) - fn(yt[i], a[i])),
+                             boot_binary_delta(cl, yt, a, b, m),
                              len(hh), hh["clip"].nunique(), 0.0,
                              "paired on common frames; CI excluding 0 = significant"))
     return rows, cms, d
@@ -828,7 +806,7 @@ def score_crosswalk(gt, runs, clips, interval=1.0):
 
 def gt_box_index(gt, clips):
     b = gt["boxes"]
-    return {c: g for c, g in b[b["clip"].isin(clips)].groupby("clip")}
+    return dict(b[b["clip"].isin(clips)].groupby("clip"))
 
 
 def detection_eval(gt_boxes_clip, pred_clip, frames, iou_thr=DET_IOU):
@@ -838,30 +816,32 @@ def detection_eval(gt_boxes_clip, pred_clip, frames, iou_thr=DET_IOU):
     'frame'. 'p' (people-group) boxes are not GT; unmatched predictions with IoA >= 0.5
     inside a 'p' box are ignored (neither TP nor FP). Returns (gt_records, n_fp, n_pred).
     """
-    gtc = gt_boxes_clip[gt_boxes_clip["frame"].isin(frames)]
-    g_by = {f: g for f, g in gtc.groupby("frame")}
-    p_by = {f: g for f, g in pred_clip[pred_clip["frame"].isin(frames)].groupby("frame")}
-    recs, n_fp, n_pred = [], 0, 0
-    for f in frames:
-        g = g_by.get(f)
-        p = p_by.get(f)
-        gpos = g[g["kind"] != "p"] if g is not None else None
-        gign = g[g["kind"] == "p"] if g is not None else None
-        pb = p[["x1", "y1", "x2", "y2"]].to_numpy(float) if p is not None else np.zeros((0, 4))
-        gb = gpos[["x1", "y1", "x2", "y2"]].to_numpy(float) if gpos is not None else np.zeros((0, 4))
-        matches = match_boxes(gb, pb, iou_thr)
+    box = ["x1", "y1", "x2", "y2"]
+    wanted = np.array(list(frames))
+    # One stable sort and binary searches are much faster than a DataFrame per frame.
+    g = gt_boxes_clip[gt_boxes_clip["frame"].isin(frames)].sort_values("frame", kind="stable")
+    p = pred_clip[pred_clip["frame"].isin(frames)].sort_values("frame", kind="stable")
+    gf, pf = g["frame"].to_numpy(), p["frame"].to_numpy()
+    gb, pb = g[box].to_numpy(float), p[box].to_numpy(float)
+    group = (g["kind"] == "p").to_numpy()
+    ids, kinds, occlusion = (g[c].to_numpy(object) for c in ("ped_id", "kind", "occlusion"))
+    bounds = zip(wanted.tolist(), np.searchsorted(gf, wanted, "left"), np.searchsorted(gf, wanted, "right"),
+                 np.searchsorted(pf, wanted, "left"), np.searchsorted(pf, wanted, "right"))
+    recs, n_fp = [], 0
+    for f, a, b, c, d in bounds:
+        pos = np.flatnonzero(~group[a:b]) + a
+        ignore = np.flatnonzero(group[a:b]) + a
+        pred = pb[c:d]
+        matches = match_boxes(gb[pos], pred, iou_thr) if len(pos) and d > c else []
         mg = {i for i, _, _ in matches}
         mp = {j for _, j, _ in matches}
-        if gpos is not None:
-            for k, r in enumerate(gpos.itertuples(index=False)):
-                recs.append((f, r.ped_id, r.kind, r.occlusion, r.y2 - r.y1, k in mg))
-        unmatched = [j for j in range(len(pb)) if j not in mp]
-        if unmatched and gign is not None and len(gign):
-            ioa = ioa_matrix(pb[unmatched], gign[["x1", "y1", "x2", "y2"]].to_numpy(float))
+        recs += [(f, ids[k], kinds[k], occlusion[k], gb[k, 3] - gb[k, 1], i in mg) for i, k in enumerate(pos)]
+        unmatched = [j for j in range(d - c) if j not in mp]
+        if unmatched and len(ignore):
+            ioa = ioa_matrix(pred[unmatched], gb[ignore])
             unmatched = [j for j, row in zip(unmatched, ioa) if row.max() < 0.5]
         n_fp += len(unmatched)
-        n_pred += len(pb)
-    return recs, n_fp, n_pred
+    return recs, n_fp, len(pb)
 
 
 def score_detection(gt, runs, clips, interval=1.0):
@@ -891,10 +871,10 @@ def score_detection(gt, runs, clips, interval=1.0):
         tables[code] = rec
         cl = pc["clip"].to_numpy()
         tp, ng, fp = pc["tp"].to_numpy(), pc["n_gt"].to_numpy(), pc["fp"].to_numpy()
-        rows.append(mrow(task, "recall", cluster_bootstrap(cl, lambda i: _div(tp[i].sum(), ng[i].sum())),
+        rows.append(mrow(task, "recall", boot_ratio(cl, tp, ng),
                          ng.sum(), len(pc), np.nan, "all non-'p' JAAD boxes on the grid"))
         rows.append(mrow(task, "precision_lower_bound",
-                         cluster_bootstrap(cl, lambda i: _div(tp[i].sum(), tp[i].sum() + fp[i].sum())),
+                         boot_ratio(cl, tp, tp + fp),
                          int(tp.sum() + fp.sum()), len(pc), np.nan,
                          "JAAD does not box every pedestrian -> precision is a LOWER bound"))
         if not rec.empty:
@@ -913,7 +893,7 @@ def score_detection(gt, runs, clips, interval=1.0):
                     if not sel.any():
                         continue
                     rows.append(mrow(task, f"recall_{label}={lv}",
-                                     cluster_bootstrap(rc[sel], lambda i, m=mt[sel]: float(m[i].mean())),
+                                     boot_ratio(rc[sel], mt[sel]),
                                      int(sel.sum()), len(set(rc[sel].tolist())), np.nan,
                                      f"recall stratified by GT {label}"))
             # Combined sub-populations. These were defined AFTER inspecting interim results, so
@@ -926,7 +906,7 @@ def score_detection(gt, runs, clips, interval=1.0):
                                ("not_fully_occluded_h>=50px", (oc != "full") & (hh >= 50))):
                 if sel.any():
                     rows.append(mrow(task, f"recall_{label}",
-                                     cluster_bootstrap(rc[sel], lambda i, m=mt[sel]: float(m[i].mean())),
+                                     boot_ratio(rc[sel], mt[sel]),
                                      int(sel.sum()), len(set(rc[sel].tolist())), np.nan,
                                      "combined GT sub-population (exploratory: chosen after interim results)"))
     return rows, cms, tables
@@ -1026,7 +1006,7 @@ def score_crossing(gt, runs, clips, matches, fps_by_clip, overlaps=None):
         return rows, cms, d_all
     cl_all = d["clip"].to_numpy()
     mt = d["matched"].to_numpy(bool)
-    rows.append(mrow(task, "match_rate", cluster_bootstrap(cl_all, lambda i: float(mt[i].mean())),
+    rows.append(mrow(task, "match_rate", boot_ratio(cl_all, mt),
                      len(d), d["clip"].nunique(), np.nan,
                      f"GT behavioural peds with a PedX track (mean IoU>={MIN_TRACK_MEAN_IOU}, "
                      f">={MIN_TRACK_COVIS} co-visible frames)"))
@@ -1044,11 +1024,11 @@ def score_crossing(gt, runs, clips, matches, fps_by_clip, overlaps=None):
             err = (tp["pedx_start_frame"].to_numpy(float) - tp["crossing_point"].to_numpy(float)) / fps
             ec = tp["clip"].to_numpy()
             rows.append(mrow(task, "onset_error_median_s",
-                             cluster_bootstrap(ec, lambda i: float(np.median(err[i]))), len(tp),
+                             boot_median(ec, err), len(tp),
                              tp["clip"].nunique(), np.nan,
                              "PedX started_frame minus JAAD crossing_point (s), true positives"))
             rows.append(mrow(task, "onset_abs_error_median_s",
-                             cluster_bootstrap(ec, lambda i: float(np.median(np.abs(err[i])))),
+                             boot_median(ec, np.abs(err)),
                              len(tp), tp["clip"].nunique(), np.nan, ""))
     mi = d_all[d_all["matched"]]
     if not mi.empty:
@@ -1067,20 +1047,24 @@ def score_crossing(gt, runs, clips, matches, fps_by_clip, overlaps=None):
         k = seen["n_overlap_ids"].to_numpy(float)
         sc = seen["clip"].to_numpy()
         rows.append(mrow("f_track_fragmentation", "ids_per_gt_pedestrian_mean",
-                         cluster_bootstrap(sc, lambda i: float(k[i].mean())), len(seen),
+                         boot_ratio(sc, k), len(seen),
                          seen["clip"].nunique(), 1.0,
                          "PedX track ids overlapping a GT behavioural pedestrian; 1.0 = no ID splits"))
         rows.append(mrow("f_track_fragmentation", "share_with_2plus_ids",
-                         cluster_bootstrap(sc, lambda i: float((k[i] >= 2).mean())), len(seen),
+                         boot_ratio(sc, k >= 2), len(seen),
                          seen["clip"].nunique(), 0.0, "share of GT pedestrians split over >=2 PedX ids"))
     return rows, cms, d_all
 
 
 def ego_table(gt, runs, clips):
     """[B3] rows with JAAD vehicle action and the production static-camera gate signals."""
-    from modules.speed.speed_estimation import (EGO_SMOOTH_SAMPLES, EGO_STATIC_MAX_EXPANSION,
-                                                EGO_STATIC_MAX_STEP_PX, _rolling_median,
-                                                estimate_ego_expansion)
+    from modules.speed.speed_estimation import (
+        EGO_SMOOTH_SAMPLES,
+        EGO_STATIC_MAX_EXPANSION,
+        EGO_STATIC_MAX_STEP_PX,
+        _rolling_median,
+        estimate_ego_expansion,
+    )
     fr = gt["frames"][["clip", "frame", "vehicle_action", "ego_stopped"]]
     parts = []
     for c in clips_with(runs, clips, "B3"):
@@ -1132,7 +1116,7 @@ def score_ego(gt, runs, clips):
                       ("step_med", "rolling-median(5) step_px used by the gate")):
         s = -d[col].to_numpy(float)
         rows.append(mrow(f"{task}_{col}", "roc_auc_stopped",
-                         cluster_bootstrap(cl, lambda i, s=s: safe_auc(yt[i], s[i])),
+                         boot_auc(cl, yt, s),
                          len(d), d["clip"].nunique(), 0.5, note))
     s_med = -d["step_med"].to_numpy(float)
     ok = np.isfinite(s_med)
@@ -1140,16 +1124,16 @@ def score_ego(gt, runs, clips):
         yp_cv = cv_threshold_predictions(yt[ok], s_med[ok], cl[ok])
         prev = float(yt[ok].mean())
         rows.append(mrow(f"{task}_step_med", "f1_cv_threshold",
-                         cluster_bootstrap(cl[ok], lambda i: f1(yt[ok][i], yp_cv[i])),
+                         boot_binary(cl[ok], yt[ok], yp_cv, "f1"),
                          int(ok.sum()), len(set(cl[ok].tolist())), f1_reference(prev),
                          "threshold on smoothed step chosen on other clips (5-fold by clip)",
-                         _pos_clips(yt[ok], cl[ok])))
+                         _pos_clips(yt[ok], cl[ok]), int(yt[ok].sum())))
     ea = d[d["exp_available"]]
     if not ea.empty:
         s = -ea["exp_abs"].to_numpy(float)
         yte = ea["ego_stopped"].to_numpy(bool)
         rows.append(mrow(f"{task}_expansion", "roc_auc_stopped",
-                         cluster_bootstrap(ea["clip"].to_numpy(), lambda i: safe_auc(yte[i], s[i])),
+                         boot_auc(ea["clip"], yte, s),
                          len(ea), ea["clip"].nunique(), 0.5,
                          "|bbox expansion rate|, frames with >=3 co-tracked pedestrians only"))
     rows.append(mrow(f"{task}_expansion", "coverage",
@@ -1171,7 +1155,7 @@ def score_looking(gt, runs, clips, matches, fps_by_clip):
     boxes = gt["boxes"]
     peds = gt["peds"].set_index(["clip", "ped_id"])
     bm = matches[matches["gt_id"].astype(str).str.contains("b")]
-    recs = []
+    recs, n_unobserved = [], 0
     for r in bm.itertuples(index=False):
         p12 = runs.read(r.clip, "P12")
         c3 = runs.read(r.clip, "C3")
@@ -1192,14 +1176,21 @@ def score_looking(gt, runs, clips, matches, fps_by_clip):
         cp = peds.at[(r.clip, r.gt_id), "crossing_point"]
         gcp = g[(g["frame"] >= cp - int(round(LOOK_WINDOW_S * fps))) & (g["frame"] < cp)] \
             if cp is not None and cp >= 0 else g.iloc[0:0]
-        looked = bool(_as_bool(pd.Series([row["looked_left"]])).iloc[0]
-                      or _as_bool(pd.Series([row["looked_right"]])).iloc[0])
+        sides = row[["looked_left", "looked_right"]]
+        looked = bool(_as_bool(sides).any())
+        if not looked and sides.isna().any():  # not observed, so not "did not look"
+            n_unobserved += 1
+            continue
         recs.append({"clip": r.clip, "gt_id": r.gt_id, "track_id": r.pred_id,
                      "pedx_looked": looked, "reliable": bool(_as_bool(pd.Series([row["reliable"]])).iloc[0]),
                      "jaad_look_pedx_window": (gw["look"] == 1).any() if not gw.empty else np.nan,
                      "jaad_look_before_cp": (gcp["look"] == 1).any() if not gcp.empty else np.nan})
     d = pd.DataFrame(recs)
     rows, cms = [], {}
+    if n_unobserved:
+        rows.append(mrow(task, "excluded_not_observed", (float(n_unobserved), np.nan, np.nan),
+                         len(d) + n_unobserved, bm["clip"].nunique(), np.nan,
+                         "matched pedestrians left out: [P12] looked_left/looked_right empty"))
     if d.empty:
         return rows, cms, d
     for col, note in (("jaad_look_pedx_window", "JAAD look in PedX's own pre-crossing window"),
@@ -1249,7 +1240,7 @@ def score_age_gender(gt, runs, clips, matches):
     if d.empty:
         return rows, cms, d
     hp = d["has_p6"].to_numpy(bool)
-    rows.append(mrow(task, "coverage", cluster_bootstrap(d["clip"].to_numpy(), lambda i: float(hp[i].mean())),
+    rows.append(mrow(task, "coverage", boot_ratio(d["clip"], hp),
                      len(d), d["clip"].nunique(), np.nan,
                      "matched behavioural peds whose PedX track has a [P6] row (face found)"))
     s = d[d["has_p6"] & d["jaad_gender"].isin(["female", "male"])]
@@ -1262,7 +1253,7 @@ def score_age_gender(gt, runs, clips, matches):
     if not s.empty:
         for cuts, name, note in ((AGE_CUTS, "", "cuts child<=12, young 13-19, adult 20-64, senior>=65"),
                                  (AGE_CUTS_ALT, "_alt", "cuts child<=12, young 13-24, adult 25-59, senior>=60")):
-            s["pedx_age"] = s["pedx_age_years"].map(lambda a: age_group(a, cuts))
+            s["pedx_age"] = s["pedx_age_years"].map(lambda a, cuts=cuts: age_group(a, cuts))
             rows += multiclass_rows(task + "_age" + name, s["jaad_age"].to_numpy(object),
                                     s["pedx_age"].to_numpy(object), s["clip"], AGE_LABELS, note=note)
         s["pedx_age"] = s["pedx_age_years"].map(age_group)
@@ -1274,7 +1265,7 @@ def score_signal_coverage(gt, runs, clips):
     """(j) [C1] signal-observation coverage vs JAAD traffic_light labels (no risky label)."""
     task = "j_risky_coverage"
     fr = gt["frames"].set_index(["clip", "frame"])["traffic_light"]
-    recs = []
+    recs, n_unjudged = [], 0
     for c in clips_with(runs, clips, "C1"):
         c1 = runs.read(c, "C1")
         c5 = runs.read(c, "C5")
@@ -1289,7 +1280,10 @@ def score_signal_coverage(gt, runs, clips):
             ran = np.nan
             if c5 is not None and not c5.empty and "ran_red_light" in c5.columns:
                 h = c5[c5["track_id"] == r.track_id]
-                ran = bool(_as_bool(h["ran_red_light"]).iloc[0]) if not h.empty else np.nan
+                if not h.empty and pd.notna(h["ran_red_light"].iloc[0]):
+                    ran = bool(_as_bool(h["ran_red_light"]).iloc[0])
+                elif not h.empty:
+                    n_unjudged += 1
             recs.append({"clip": c, "track_id": r.track_id, "pedx_coverage": float(r.signal_coverage),
                          "pedx_determined": pd.notna(r.risk), "jaad_light_frac": gl,
                          "jaad_any_light": bool(gl > 0) if gl == gl else False,
@@ -1306,17 +1300,22 @@ def score_signal_coverage(gt, runs, clips):
     anyl = d["jaad_any_light"].to_numpy(bool)
     pc = d["pedx_coverage"].to_numpy(float)
     gl = d["jaad_light_frac"].to_numpy(float)
-    rows.append(mrow(task, "pedx_determined_share", cluster_bootstrap(cl, lambda i: float(det[i].mean())),
+    rows.append(mrow(task, "pedx_determined_share", boot_ratio(cl, det),
                      len(d), nc, float(anyl.mean()),
                      "[C1] crossings with an observed signal; base_rate = share whose window has a JAAD light"))
-    rows.append(mrow(task, "pedx_mean_signal_coverage", cluster_bootstrap(cl, lambda i: float(pc[i].mean())),
+    rows.append(mrow(task, "pedx_mean_signal_coverage", boot_ratio(cl, pc),
                      len(d), nc, float(np.nanmean(gl)),
                      "base_rate = mean JAAD light-labelled share of the same windows"))
+    if n_unjudged:
+        rows.append(mrow(task, "C5_excluded_not_judged", (float(n_unjudged), np.nan, np.nan),
+                         len(d), nc, np.nan, "crossings left out of the [C5] count: ran_red_light empty"))
     rows += binary_rows(task + "_observed", anyl, det, cl, metrics=("precision", "recall"),
                         note="PedX 'signal observed' vs JAAD 'light labelled' in the crossing window")
     if d["ran_red_light"].notna().any():
-        rr = d[d["ran_red_light"] == True]  # noqa: E712
-        rows.append(mrow(task, "C5_ran_red_count", (float(len(rr)), np.nan, np.nan), len(d), nc,
+        rr = d[d["ran_red_light"] == True]
+        judged = d[d["ran_red_light"].notna()]
+        rows.append(mrow(task, "C5_ran_red_count", (float(len(rr)), np.nan, np.nan), len(judged),
+                         judged["clip"].nunique(),
                          np.nan, "count only; JAAD green share in those windows: "
                          + (f"{rr['jaad_green_frac'].mean():.2f}" if len(rr) else "n/a")))
     return rows, {}, d
@@ -1367,7 +1366,7 @@ def score_signs(gt, runs, clips):
         for lab in ("ped_sign", "stop_sign"):
             v = (d[lab].to_numpy() == 1)
             rows.append(mrow(f"k_signs_class[{k}]", f"precision_{lab}",
-                             cluster_bootstrap(cl[sel], lambda i, v=v[sel]: float(v[i].mean())),
+                             boot_ratio(cl[sel], v[sel]),
                              int(sel.sum()), len(set(cl[sel].tolist())), float(v.mean()),
                              "descriptive: share of frames where [E3] flags this class that JAAD "
                              "labels with the sign; base_rate = overall prevalence"))

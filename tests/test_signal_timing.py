@@ -21,7 +21,7 @@ from modules.insights.signal_timing import (
     PHASE_CONVENTION,
     build_sustained_segments,
     compute_signal_timing_rows,
-    extract_color_samples,
+    observed_phases,
     run_signal_timing,
 )
 
@@ -66,8 +66,7 @@ def test_clean_phases_exact_deltas():
     colors = ["red"] * 10 + ["green"] * 10 + ["red"] * 10
     e2 = _e2_1hz(colors)
 
-    samples = extract_color_samples(e2, FPS)
-    segments, transitions = build_sustained_segments(samples)
+    segments, transitions = build_sustained_segments(*observed_phases(e2, FPS))
     assert len(segments) == 3, segments
     assert [(round(t, 6), a, b) for t, a, b in transitions] == [
         (10.0, "red", "green"),
@@ -125,12 +124,11 @@ def test_one_sample_flicker_rejected():
     colors = ["red"] * 10 + ["green"] + ["red"] * 19
     e2 = _e2_1hz(colors)
 
-    samples = extract_color_samples(e2, FPS)
-    segments, transitions = build_sustained_segments(samples)
-    # The 1 s green run is below the 3 s sustain threshold: no transitions,
-    # and the two red runs merge into one sustained red state.
+    segments, transitions = build_sustained_segments(*observed_phases(e2, FPS))
+    # The 1 s green run is below the 3 s sustain threshold: no transitions, and
+    # neither red phase is extended over it.
     assert transitions == [], transitions
-    assert len(segments) == 1 and segments[0][2] == "red", segments
+    assert [s[2] for s in segments] == ["red", "red"], segments
 
     c3 = _c3([(1, True, 630, 750)])  # t_start=21
     rows = compute_signal_timing_rows(c3, e2, FPS)
@@ -167,7 +165,7 @@ def test_sampling_offset_invariance():
     # Same underlying phase plan (vehicle red until 10 s, then green until
     # 20 s, then red), sampled at 1 Hz with different grid offsets. The
     # measured delta_start_s may move by at most one sampling interval (1 s).
-    colors = ["red"] * 10 + ["green"] * 10 + ["red"] * 10
+    ["red"] * 10 + ["green"] * 10 + ["red"] * 10
     c3 = _c3([(1, True, 630, 750)])  # t_start = 21 s
 
     deltas = []
@@ -192,7 +190,7 @@ def test_sampling_offset_invariance():
     assert abs(ref - 1.0) < 1e-9, deltas
     for d in deltas[1:]:
         assert abs(d - ref) <= 1.0 + 1e-9, deltas
-    print("test_sampling_offset_invariance OK  deltas=%s" % (deltas,))
+    print(f"test_sampling_offset_invariance OK  deltas={deltas}")
 
 
 def test_transition_outside_window_gives_none():

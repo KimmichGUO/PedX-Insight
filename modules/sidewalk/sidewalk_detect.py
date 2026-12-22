@@ -1,14 +1,16 @@
-import os
-import cv2
 import csv
-import sys
-from time import time as t
-from datetime import timedelta
-from collections import deque
-from elements.SGD import SGDepth_Model
-from elements.asset import apply_mask
-from SGDepth.arguments import InferenceEvaluationArguments
 import math
+import os
+import sys
+from datetime import timedelta
+from pathlib import Path
+from time import perf_counter as t
+
+import cv2
+from elements.asset import apply_mask
+from elements.SGD import SGDepth_Model
+from SGDepth.arguments import InferenceEvaluationArguments
+
 RESULTS_ROOT = os.environ.get("PEDX_RESULTS_ROOT") or "analysis_results"
 
 # Parse original arguments (now includes analyze_interval_sec)
@@ -16,7 +18,7 @@ opt = InferenceEvaluationArguments().parse()
 
 analyze_interval_sec = opt.analyze_interval_sec
 
-depth_seg_estimator = SGDepth_Model(opt.disp_detector)
+depth_seg_estimator = SGDepth_Model()
 
 cap = cv2.VideoCapture(opt.video)
 frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
@@ -55,20 +57,18 @@ sidewalk_class_id = 1
 MIN_AREA_THRESHOLD = 500
 frame_num = 0
 
-while cap.isOpened():
-    ret, frame = cap.read()
-    if not ret:
-        break
-
+while cap.grab():
     frame_num += 1
 
     if frame_num % analyze_every_n_frames != 0:
         continue
 
-    tc = t()
-    main_frame = frame.copy()
+    ret, frame = cap.retrieve()
+    if not ret:
+        continue
 
-    depth, seg_img = depth_seg_estimator.inference(frame)
+    tc = t()
+    seg_img = depth_seg_estimator.inference(frame)
 
     sidewalk_mask = (seg_img == sidewalk_class_id).astype('uint8') * 255
     contours, _ = cv2.findContours(sidewalk_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -103,7 +103,7 @@ while cap.isOpened():
     else:
         writer.writerow([frame_num, ""])
 
-    if opt.mode != 'night':
+    if opt.save and opt.mode != 'night':
         frame = apply_mask(frame, seg_img, mode=opt.mode)
 
     t2 = t()
@@ -117,13 +117,11 @@ while cap.isOpened():
     if opt.save:
         out.write(frame)
         if opt.save_frames:
-            cv2.imwrite(os.path.join(output_frames_folder, f'{frame_num:04d}.jpg'), frame)
-
-    noshow = 1
-    if not noshow:
-        cv2.imshow('Sidewalk Detection', frame)
-        if cv2.waitKey(1) & 0xFF == ord('q'):
-            break
+            # cv2.imwrite fails silently on non-ASCII Windows paths.
+            encoded, jpg = cv2.imencode('.jpg', frame)
+            if not encoded:
+                raise OSError(f"Could not encode frame {frame_num}")
+            Path(output_frames_folder, f'{frame_num:04d}.jpg').write_bytes(jpg.tobytes())
 
     sys.stdout.write(f"\r[Input Video: {opt.video}] [{frame_num}/{frame_count} Analyzed Frames] [FPS: {fps_real:.2f}] [ET: {estimated_time}] [Interval: {analyze_interval_sec}s]")
     sys.stdout.flush()
@@ -132,13 +130,5 @@ cap.release()
 csvfile.close()
 if opt.save:
     out.release()
-# destroyAllWindows only closes HighGUI windows; it raises cv2.error when OpenCV has no GUI backend
-# (e.g. opencv-python and -headless installed side by side), and in crosswalk/traffic_sign it ran
-# BEFORE the CSV was written, so a harmless cleanup call lost the whole mode's output.
-try:
-    cv2.destroyAllWindows()
-except cv2.error:
-    pass
-
 print(f"\nSidewalk detection results saved to {sidewalk_csv_path}")
 print(f"Analysis completed with {analyze_interval_sec}s interval ({analyze_every_n_frames} frames)")

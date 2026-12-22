@@ -29,7 +29,7 @@ import torch
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO_ROOT)
 
-from modules.scene_seg import scene_seg as ss  # noqa: E402
+from modules.scene_seg import scene_seg as ss
 
 EXPECTED_COLUMNS = [
     "frame_id", "crosswalk_frac", "sidewalk_frac", "curb_frac", "road_frac",
@@ -199,11 +199,11 @@ def test_missing_class_name_fails_loudly():
 
 
 def test_import_is_cheap():
-    code = ("import sys; sys.path.insert(0, %r); "
+    code = (f"import sys; sys.path.insert(0, {REPO_ROOT!r}); "
             "import modules.scene_seg.scene_seg; "
-            "print('torch' in sys.modules, 'transformers' in sys.modules)" % REPO_ROOT)
+            "print('torch' in sys.modules, 'transformers' in sys.modules)")
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
-                         cwd=REPO_ROOT, timeout=120)
+                         cwd=REPO_ROOT, timeout=120, check=False)
     assert out.returncode == 0, out.stderr
     assert out.stdout.split() == ["False", "False"], out.stdout
 
@@ -320,14 +320,14 @@ def test_results_root_env_var_redirects_output(tmp_path):
     """PEDX_RESULTS_ROOT set BEFORE import must redirect the default output path."""
     root = tmp_path / "redirected"
     code = (
-        "import sys; sys.path.insert(0, %r)\n"
+        f"import sys; sys.path.insert(0, {REPO_ROOT!r})\n"
         "from modules.scene_seg import scene_seg as ss\n"
         "print(ss.RESULTS_ROOT)\n"
-        "print(ss._default_output_path('/some/dir/Paris1_abc.mp4'))\n" % REPO_ROOT
+        "print(ss._default_output_path('/some/dir/Paris1_abc.mp4'))\n"
     )
     env = dict(os.environ, PEDX_RESULTS_ROOT=str(root))
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
-                         cwd=str(tmp_path), env=env, timeout=120)
+                         cwd=str(tmp_path), env=env, timeout=120, check=False)
     assert out.returncode == 0, out.stderr
     lines = out.stdout.strip().splitlines()
     assert lines[0] == str(root)

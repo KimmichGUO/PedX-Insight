@@ -48,8 +48,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import pandas as pd
 
-from modules.insights.pet_conflicts import (OUTPUT_COLUMNS, local_camera_stats,
-                                            pet_from_tracks, run_pet_conflicts)
+from modules.insights.pet_conflicts import OUTPUT_COLUMNS, local_camera_stats, pet_from_tracks, run_pet_conflicts
 
 FPS = 10.0
 
@@ -274,7 +273,7 @@ def test_forward_motion_gated():
         assert r["ego_expansion"] > 0.05, r["ego_expansion"]
         assert bool(r["camera_pan_ok"]) is False
         assert pd.isna(r["min_pet_s"])
-        print("test_forward_motion_gated OK (expansion %.3f/s -> gated)" % r["ego_expansion"])
+        print("test_forward_motion_gated OK (expansion {:.3f}/s -> gated)".format(r["ego_expansion"]))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

@@ -1,7 +1,9 @@
 import os
+
 import cv2
 import pandas as pd
 from shapely.geometry import Point, Polygon
+
 from modules.paths import RESULTS_ROOT
 
 OUTPUT_COLUMNS = ['track_id', 'crossed', 'started_frame', 'ended_frame', 'movement_type']
@@ -47,7 +49,9 @@ def detect_crossing(video_path, tracked_csv_path=None, sidewalk_csv_path=None, o
     """Region-based crossing judge (replaces the raw frame-midline test).
 
     A track counts as crossed when its foot-point sweeps >= 2 of 5 vertical image
-    regions AND it leaves the detected sidewalk at some point. This rejects
+    regions AND it leaves the detected sidewalk at some point. Only frames with a
+    detected sidewalk polygon say whether it did; a track without any such frame is
+    judged by the region sweep alone. This rejects
     pedestrians walking parallel to the road on the sidewalk (the midline test's
     main false positive) and is less sensitive to exactly where the crossing sits
     in frame. Output schema matches the old [C3]crossing_judge.csv (plus an extra
@@ -122,30 +126,25 @@ def detect_crossing(video_path, tracked_csv_path=None, sidewalk_csv_path=None, o
             center = ((x1 + x2) / 2, y2)          # foot-point (ground contact), not the head
             radius = width
             polys = polygons_by_frame.get(frames[i], [])
-            in_sidewalk_status.append(point_in_sidewalk(center, radius, polys))
+            # None: no sidewalk detected on this frame, so the position is unknown.
+            in_sidewalk_status.append(point_in_sidewalk(center, radius, polys) if polys else None)
             x_center_history.append((x1 + x2) / 2)
 
         min_region = int(min(x_center_history) // region_width)
         max_region = int(max(x_center_history) // region_width)
         crossed_region = (max_region - min_region) >= 2
-        ever_left_sidewalk = not all(in_sidewalk_status)
+        observed = [(f, on) for f, on in zip(frames, in_sidewalk_status) if on is not None]
+        ever_left_sidewalk = not observed or not all(on for _, on in observed)
         crossed = crossed_region and ever_left_sidewalk
 
         start_cross_frame = end_cross_frame = movement_type = None
-        if crossed and polygons_by_frame:
-            for i in range(len(in_sidewalk_status)):
-                if not in_sidewalk_status[i]:
-                    start_cross_frame = frames[i]
-                    break
-            for i in range(len(in_sidewalk_status)):
-                if start_cross_frame is not None and frames[i] > start_cross_frame and in_sidewalk_status[i]:
-                    end_cross_frame = frames[i]
-                    break
-            if end_cross_frame is None:
-                end_cross_frame = frames[-1]
+        if crossed and observed:
+            start_cross_frame = next(f for f, on in observed if not on)
+            end_cross_frame = next((f for f, on in observed if on and f > start_cross_frame),
+                                   frames[-1])
 
-            start_status = in_sidewalk_status[0]
-            end_status = in_sidewalk_status[-1]
+            start_status = observed[0][1]
+            end_status = observed[-1][1]
             if start_status and end_status:
                 movement_type = "sidewalk-road-sidewalk"
             elif start_status and not end_status:
@@ -155,9 +154,8 @@ def detect_crossing(video_path, tracked_csv_path=None, sidewalk_csv_path=None, o
             else:
                 movement_type = "road-to-road"
         elif crossed:
-            # No sidewalk data ([E9] absent): in_sidewalk_status is all-False, which would
-            # degrade started/ended to the whole track span (inflating every downstream
-            # window). Approximate the crossing window from the region sweep instead: from
+            # No sidewalk observation for this track: the whole track span would inflate
+            # every downstream window. Approximate the crossing window from the region sweep instead: from
             # the last sample still in the starting region to the first sample reaching the
             # far extreme region.
             regions = [int(x // region_width) for x in x_center_history]

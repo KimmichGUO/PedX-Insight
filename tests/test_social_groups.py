@@ -4,8 +4,8 @@ Run from the repo root:  python tests/test_social_groups.py
 """
 
 import os
-import sys
 import shutil
+import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -14,9 +14,13 @@ import numpy as np
 import pandas as pd
 
 from modules.insights.social_groups import (
-    GROUPS_COLUMNS, CROSSINGS_COLUMNS,
-    detect_group_edges, connected_components, build_group_rows,
-    build_crossing_rows, run_social_groups,
+    CROSSINGS_COLUMNS,
+    GROUPS_COLUMNS,
+    build_crossing_rows,
+    build_group_rows,
+    connected_components,
+    detect_group_edges,
+    run_social_groups,
 )
 
 SCALE = 20.0          # px per metre used by the synthetic fixtures

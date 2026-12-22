@@ -1,8 +1,10 @@
-import pandas as pd
-import numpy as np
 import os
-import math
+
+import numpy as np
+import pandas as pd
+
 from modules.paths import RESULTS_ROOT
+
 
 def calculate_nearby_count(video_path, crossing_csv=None, tracked_pede_csv=None, output_csv_path=None):
     video_name = os.path.splitext(os.path.basename(video_path))[0]
@@ -36,6 +38,9 @@ def calculate_nearby_count(video_path, crossing_csv=None, tracked_pede_csv=None,
 
     for _, row in crossing_df.iterrows():
         track_id = row['track_id']
+        if pd.isna(row['started_frame']) or pd.isna(row['ended_frame']):
+            results.append([track_id, np.nan, np.nan])
+            continue
         start_frame = int(row['started_frame'])
         end_frame = int(row['ended_frame'])
         total_frames = end_frame - start_frame + 1
@@ -77,8 +82,8 @@ def calculate_nearby_count(video_path, crossing_csv=None, tracked_pede_csv=None,
             if frame_id <= first_5th_frames:
                 nearby_counts_first_5th.append(nearby_count)
 
-        avg_first_5th = math.ceil(np.mean(nearby_counts_first_5th)) if nearby_counts_first_5th else 0
-        avg_all = math.ceil(np.mean(nearby_counts_all)) if nearby_counts_all else 0
+        avg_first_5th = round(float(np.mean(nearby_counts_first_5th)), 2) if nearby_counts_first_5th else np.nan
+        avg_all = round(float(np.mean(nearby_counts_all)), 2) if nearby_counts_all else np.nan
 
         results.append([track_id, avg_first_5th, avg_all])
 

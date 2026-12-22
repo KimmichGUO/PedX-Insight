@@ -1,7 +1,10 @@
 import os
+from collections import Counter, defaultdict
+
 import cv2
 import pandas as pd
-from collections import defaultdict, Counter
+
+from modules.detection import NMS, precision
 from modules.paths import RESULTS_ROOT
 
 # Output-schema vehicle types (kept identical so [C6]crossing_ve_count.csv columns never change).
@@ -118,8 +121,8 @@ def analyze_vehicle_during_crossing(
 
     if vehicle_crossings is None:
         # Fallback: run our own dense pass (sidecar unavailable, e.g. standalone mode).
-        from ultralytics import YOLO
         import torch
+        from ultralytics import YOLO
         if use_coco:
             model = YOLO(coco_model_path)
             class_map = COCO_TO_TYPE
@@ -130,7 +133,6 @@ def analyze_vehicle_during_crossing(
             model_note = "best.pt (region-specific)"
         device = "cuda" if torch.cuda.is_available() else "cpu"
         model.to(device)
-        use_half = device == "cuda"
 
         vehicle_crossings = []
         cap = cv2.VideoCapture(video_path)
@@ -159,21 +161,20 @@ def analyze_vehicle_during_crossing(
                 track_results = model.track(
                     frame, persist=True, tracker="bytetrack.yaml",
                     conf=conf_thresh, classes=allowed_classes,
-                    half=use_half, verbose=False,
+                    verbose=False, **NMS, **precision(device),
                 )
                 boxes = track_results[0].boxes
                 if boxes is None or len(boxes) == 0 or boxes.id is None:
                     continue
 
-                for box, track_id, cls_id, conf in zip(boxes.xyxy, boxes.id, boxes.cls, boxes.conf):
-                    track_id = int(track_id.cpu().numpy())
-                    cls_id = int(cls_id.cpu().numpy())
-                    conf = float(conf.cpu().numpy())
+                # One transfer per frame. Columns: x1, y1, x2, y2, track_id, conf, cls.
+                for x1, y1, x2, y2, track_id, conf, cls_id in boxes.data.cpu().numpy():
+                    track_id, cls_id, conf = int(track_id), int(cls_id), float(conf)
                     if cls_id not in class_map or conf < conf_thresh:
                         continue
                     vtype = class_map[cls_id]
-                    cx = float((box[0] + box[2]) / 2.0)
-                    cy = float((box[1] + box[3]) / 2.0)
+                    cx = float((x1 + x2) / 2.0)
+                    cy = float((y1 + y2) / 2.0)
                     track_frames[track_id] += 1
                     track_class_votes[track_id][vtype] += 1
                     side_y = 1 if cy >= line_y else -1
@@ -202,7 +203,7 @@ def analyze_vehicle_during_crossing(
         except (ValueError, TypeError):
             start_frame, end_frame = None, None
 
-        cumulative_counts = {name: 0 for name in id2name.values()}
+        cumulative_counts = dict.fromkeys(id2name.values(), 0)
         if start_frame is not None and end_frame is not None:
             for vc in vehicle_crossings:
                 if start_frame <= vc['frame'] <= end_frame:

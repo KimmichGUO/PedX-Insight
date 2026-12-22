@@ -1,12 +1,16 @@
+import math
 import os
+from collections import Counter, defaultdict
+
 import cv2
 import pandas as pd
-from collections import Counter, defaultdict
-from ultralytics import YOLO
-import supervision as sv
-import math
 import torch
+from ultralytics import YOLO
+
+from modules.detection import NMS
+from modules.frames import SampledFrames, frame_rate
 from modules.paths import RESULTS_ROOT
+
 
 def run_vehicle_frame_analysis(video_path, analyze_interval_sec=1.0, weights="modules/type_vehicle/best.pt",
                                output_csv_path=None):
@@ -20,35 +24,28 @@ def run_vehicle_frame_analysis(video_path, analyze_interval_sec=1.0, weights="mo
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model.to(device)
 
+    class_name_list = list(model.model.names.values())
+    columns = ["frame_id"] + sorted(class_name_list) + ["total"]
+
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
         print(f"Error: Could not open video: {video_path}")
+        pd.DataFrame(columns=columns).to_csv(output_csv_path, index=False)
         cap.release()
         return
 
-    fps = cap.get(cv2.CAP_PROP_FPS)
-    fps = math.ceil(fps) if fps > 0 else 30
+    fps = math.ceil(frame_rate(cap))
     analyze_every_n_frames = max(1, int(fps * analyze_interval_sec))
 
-    class_name_list = list(model.model.names.values())
-    box_annotator = sv.BoxAnnotator()
-
     results_list = []
-    frame_id = -1
 
-    while cap.isOpened():
-        ret, frame = cap.read()
-        if not ret:
-            break
-        frame_id += 1
-
-        if frame_id % analyze_every_n_frames != 0:
+    for frame_id, frame in SampledFrames(cap, analyze_every_n_frames):
+        if frame is None:
             continue
 
-        result = model.predict(frame, verbose=False)[0]
-        detections = sv.Detections.from_ultralytics(result)
+        result = model.predict(frame, verbose=False, **NMS)[0]
 
-        frame_counter = Counter(detections.class_id)
+        frame_counter = Counter(result.boxes.cls.int().tolist())
         stat = defaultdict(int)
 
         for class_id, count in frame_counter.items():
@@ -66,7 +63,6 @@ def run_vehicle_frame_analysis(video_path, analyze_interval_sec=1.0, weights="mo
     cap.release()
 
     df = pd.DataFrame(results_list)
-    columns = ["frame_id"] + sorted(class_name_list) + ["total"]
     # reindex (not df[columns]) so an empty results_list — a video with no analyzed frames —
     # still yields the expected header instead of raising KeyError on absent columns.
     df = df.reindex(columns=columns)

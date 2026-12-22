@@ -1,7 +1,7 @@
 """Synthetic video/CSV coverage for OpenCV 4/5 road-width Hough layouts."""
 import csv
-from pathlib import Path
 import sys
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -10,7 +10,6 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from modules.road_width import road_width
-
 
 OUTPUT_COLUMNS = ['Frame Index', 'Time (s)', 'Road Width (px)', 'Road Width (m)']
 SEGMENTS = np.array([[80, 180, 100, 132], [240, 180, 220, 132]], dtype=np.int32)
@@ -51,10 +50,10 @@ def test_road_width_video_csv_supports_both_hough_layouts(video_and_output, monk
     assert list(result.columns) == OUTPUT_COLUMNS
     assert result['Frame Index'].tolist() == [4, 8]
     assert result['Time (s)'].tolist() == [1.0, 2.0]
-    # The known projective fixture maps 140 birdseye pixels to 64.9 native
-    # pixels; the adjacent lane CSV supplies 160 native pixels per 3.5 metres.
+    # The known projective fixture maps 140 birdseye pixels to 64.9 native pixels.
     np.testing.assert_allclose(result['Road Width (px)'], [64.9, 64.9], atol=0.1)
-    np.testing.assert_allclose(result['Road Width (m)'], [1.42, 1.42], atol=0.01)
+    # Metres are not validated, so they stay unobserved even with a [V5] lane file.
+    assert result['Road Width (m)'].isna().all()
 
 
 def test_road_width_no_hough_lines_keeps_unknown_widths(video_and_output, monkeypatch):
@@ -67,10 +66,15 @@ def test_road_width_no_hough_lines_keeps_unknown_widths(video_and_output, monkey
     assert result[['Road Width (px)', 'Road Width (m)']].isna().all().all()
 
 
-def test_road_width_detected_pixels_without_lane_scale_do_not_fabricate_metres(video_and_output, monkeypatch):
+def test_roi_mask_border_is_not_an_edge(video_and_output, monkeypatch):
+    """A featureless frame has no edges, so neither the ROI nor the warp may create any."""
     video, output = video_and_output
-    monkeypatch.setattr(road_width.cv2, 'HoughLinesP', lambda *args, **kwargs: SEGMENTS)
+    writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*'MJPG'), 4, (320, 240))
+    for _ in range(8):
+        writer.write(np.full((240, 320, 3), 150, dtype=np.uint8))
+    writer.release()
+    edge_pixels = []
+    monkeypatch.setattr(road_width.cv2, 'HoughLinesP',
+                        lambda edges, *args, **kwargs: edge_pixels.append(int((edges > 0).sum())))
     road_width.run_road_width_analysis(str(video), output_csv_path=str(output))
-    result = pd.read_csv(output)
-    assert len(result) == 2 and result['Road Width (px)'].notna().all()
-    assert result['Road Width (m)'].isna().all()
+    assert edge_pixels == [0, 0]

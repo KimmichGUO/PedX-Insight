@@ -32,8 +32,12 @@ REPO = Path(__file__).resolve().parents[2]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-from validation.jaad.run_pedx import (DEFAULT_JAAD_ROOT, DEFAULT_RESULTS_ROOT,  # noqa: E402
-                                      assert_isolated, read_clips_file)
+from validation.jaad.run_pedx import (
+    DEFAULT_JAAD_ROOT,
+    DEFAULT_RESULTS_ROOT,
+    assert_isolated,
+    read_clips_file,
+)
 
 PROBE_X7 = "[X7]crosswalk_class_probe.csv"
 X7_COLUMNS = ["frame_id", "conf_cls0", "conf_cls4", "n_cls0", "n_cls4"]
@@ -104,7 +108,8 @@ def main(argv=None):
     os.chdir(REPO)                       # weight paths are repo-relative, as in main.py
     import torch
     from ultralytics import YOLO
-    from modules.crosswalk.crosswalk import MIN_CROSSWALK_BOX_W_PX, MIN_CROSSWALK_BOX_H_PX
+
+    from modules.crosswalk.crosswalk import MIN_CROSSWALK_BOX_H_PX, MIN_CROSSWALK_BOX_W_PX
     model = YOLO("modules/crosswalk/best.pt")
     names = model.names
     assert names.get(4) == "crosswalk", f"unexpected class map {names}"
@@ -125,4 +130,5 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(errors="backslashreplace")
     main()

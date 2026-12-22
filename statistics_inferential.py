@@ -35,9 +35,11 @@ are dominated by ID switches and waiting pedestrians (documented in modules/spee
 
 import os
 import re
+import sys
 import warnings
 
 import matplotlib
+
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.ticker
@@ -46,9 +48,9 @@ import pandas as pd
 from matplotlib.backends.backend_pdf import PdfPages
 from scipy import stats
 
-from modules.stats_utils import SEED, age_band, bh_fdr, city_cluster_id
 from modules.paths import SUMMARY_ROOT
 from modules.quality import apply_metric_policy
+from modules.stats_utils import SEED, age_band, bh_fdr, city_cluster_id, drop_conflicting_videos
 
 OUT = SUMMARY_ROOT
 # No CreationDate: identical results give byte-identical PDFs, so the tracked summary_data/
@@ -64,6 +66,7 @@ SPLIT_NOTE = ("city and video variance are not separable ({k} cities have more t
               "which includes between-city variance")
 MIN_LEVEL_N = 20      # categorical levels with fewer rows are dropped from that model
 MAX_LOGIT_SE = 5.0    # a logit SE beyond this signals (quasi-)separation, not an estimate
+MAX_LOGIT_COEF = 10.0  # so does a coefficient beyond this; its sandwich SE can go to 0
 
 BINARY_OUTCOMES = ["run_red_light", "risky_crossing"]
 SPEED_OUTCOME = "crossing_speed_mps"
@@ -84,9 +87,9 @@ def load():
     include_experimental = os.environ.get("PEDX_INCLUDE_EXPERIMENTAL") == "1"
     ped = apply_metric_policy(pd.read_csv(f"{OUT}/all_pedestrian_info.csv", encoding="utf-8"), include_experimental=include_experimental)
     vid = apply_metric_policy(pd.read_csv(f"{OUT}/all_video_info.csv", encoding="utf-8"), include_experimental=include_experimental)
-    nuis = vid[["link", "pipeline_version", "traffic_light_prob", "risky_crossing_coverage"]]
-    d = ped.merge(nuis, on="link", how="left")
-    d = city_cluster_id(d)
+    ped, vid = drop_conflicting_videos(city_cluster_id(ped), city_cluster_id(vid))
+    nuis = vid[["video_name", "pipeline_version", "traffic_light_prob", "risky_crossing_coverage"]]
+    d = ped.merge(nuis, left_on="city_link", right_on="video_name", how="left", validate="many_to_one")
     num = lambda c: pd.to_numeric(d[c], errors="coerce")
     for c in BINARY_OUTCOMES + [SPEED_OUTCOME, "traffic_light_prob", "risky_crossing_coverage"]:
         d[c] = num(c)
@@ -94,7 +97,7 @@ def load():
     d["age_band"] = age_band(d["age"]).astype(object)
     d["phone"] = num("phone_using")
     d["nearby_start"] = num("nearby_count_beginning")
-    tv = num("avg_vehicle_total")
+    tv = num("avg_vehicle_total").where(lambda s: s >= 0)  # -1 codes "not observed"
     d["traffic_z"] = (tv - tv.mean()) / tv.std()
     d["dense"] = (d["pipeline_version"] == "dense_v2").astype(float)
     lo, hi = SPEED_RANGE_MPS
@@ -122,6 +125,17 @@ def _support_issue(sub, outcome):
             return "outcome is not binary"
         if min(int(sub[outcome].sum()), int((sub[outcome] == 0).sum())) < MIN_EVENTS:
             return "too few events or non-events"
+    return None
+
+
+def _separation_issue(sub, outcome, predictors):
+    """An empty cell in a categorical or binary predictor separates a logistic model."""
+    for col in predictors:
+        if sub[col].dtype == object or sub[col].nunique() <= 2:
+            events = sub.groupby(col)[outcome].agg(["sum", "count"])
+            empty = events[(events["sum"] == 0) | (events["sum"] == events["count"])]
+            if len(empty):
+                return f"not estimable: no events or no non-events at {col}={empty.index[0]}"
     return None
 
 
@@ -324,6 +338,8 @@ def associations(d):
                     "caveat": "; ".join(x for x in [caveat, ("dropped sparse levels: "
                                                              + ", ".join(dropped)) if dropped else ""] if x)}
             issue = _support_issue(sub, y)
+            if not issue and y in BINARY_OUTCOMES:
+                issue = _separation_issue(sub, y, needed + nuis)
             if issue:
                 rows.append({**base, "term": fam, "note": issue})
                 continue
@@ -345,6 +361,10 @@ def associations(d):
                         params, ses = res.params, res.bse
             except Exception as e:
                 rows.append({**base, "term": fam, "note": f"failed: {e}"})
+                continue
+            if scale == "odds_ratio" and (params.drop("Intercept").abs() > MAX_LOGIT_COEF).any():
+                rows.append({**base, "term": fam,
+                             "note": f"not estimable: |coefficient| > {MAX_LOGIT_COEF:g} (separation)"})
                 continue
             for term in params.index:
                 if term == "Intercept" or term in nuis:
@@ -388,6 +408,8 @@ def forest_plot(assoc, path):
     est = assoc.dropna(subset=["estimate"])
     if est.empty:
         print(f"PDF skipped (no estimates): {path}")
+        if os.path.exists(path):
+            os.remove(path)
         return
     with PdfPages(path, metadata=PDF_METADATA) as pdf:
         for y, grp in est.groupby("outcome", sort=False):
@@ -434,5 +456,6 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(errors="backslashreplace")
     os.makedirs(OUT, exist_ok=True)
     main()

@@ -1,10 +1,30 @@
+import math
 import os
+from pathlib import Path
+
 import cv2
 import pandas as pd
-from ultralytics import YOLO
-import math
 import torch
+from ultralytics import YOLO
+
+from modules.detection import NMS, precision
+from modules.frames import frame_rate
 from modules.paths import RESULTS_ROOT
+
+
+def sampling_cadence(fps, analyze_interval_sec=1.0, tracking_fps=15.0):
+    """Return `(analyze_every_n_frames, track_stride)`.
+
+    N = ceil(fps * interval) is the grid of the environment detectors. The tracking stride
+    is the divisor of N closest to round(fps / tracking_fps), the smaller one on a tie, so
+    every [B1] frame is also a tracked frame at a regular step.
+    """
+    n = max(1, math.ceil(fps * analyze_interval_sec))
+    if not tracking_fps or tracking_fps <= 0:
+        return n, n
+    target = max(1, round(fps / tracking_fps))
+    stride = min((d for d in range(1, n + 1) if n % d == 0), key=lambda d: (abs(d - target), d))
+    return n, stride
 
 
 def ultralytics_pedestrian_tracking_with_imgsave(video_path, analyze_interval_sec=1.0,
@@ -62,9 +82,7 @@ def ultralytics_pedestrian_tracking_with_imgsave(video_path, analyze_interval_se
     if not cap.isOpened():
         cap.release()
         raise FileNotFoundError(f"Cannot open video: {video_path}")
-    fps = cap.get(cv2.CAP_PROP_FPS)
-    if fps <= 0:
-        fps = 30
+    fps = frame_rate(cap)
 
     # [B0] sidecar: fps/width/height for consumers that run AFTER the video is deleted
     # (crossing judge frame-width fallback, insight modules needing fps, etc.).
@@ -76,19 +94,8 @@ def ultralytics_pedestrian_tracking_with_imgsave(video_path, analyze_interval_se
         "total_frames": int(cap.get(cv2.CAP_PROP_FRAME_COUNT)),
     }]).to_csv(os.path.join(output_dir, "[B0]video_meta.csv"), index=False)
 
-    # [B1] cadence (classification/environment modules): every N frames ~= analysis_interval.
-    analyze_every_n_frames = max(1, math.ceil(fps * analyze_interval_sec))
-    # Dense tracking cadence: aim for ~tracking_fps so a walking pedestrian moves well under
-    # one box width between tracker updates and ByteTrack association stays valid.
-    if tracking_fps and tracking_fps > 0:
-        track_stride = max(1, round(fps / tracking_fps))
-        # Snap the [B1] cadence onto the dense grid: at e.g. 25 fps analyze_every=25 with
-        # stride 2 would insert off-grid tracker steps with irregular dt, degrading the
-        # Kalman prediction. A ~4% shorter B1 interval is harmless; irregular steps are not.
-        analyze_every_n_frames = max(track_stride,
-                                     (analyze_every_n_frames // track_stride) * track_stride)
-    else:
-        track_stride = analyze_every_n_frames
+    # [B1] rows every N frames; the tracker runs densely so association holds.
+    analyze_every_n_frames, track_stride = sampling_cadence(fps, analyze_interval_sec, tracking_fps)
 
     frame_id = 0
     b1_results = []
@@ -96,18 +103,16 @@ def ultralytics_pedestrian_tracking_with_imgsave(video_path, analyze_interval_se
     target_cls = 0
     saved_frames = {}
 
-    use_half = device == "cuda"          # FP16 roughly halves GPU inference time
-
     while cap.isOpened():
         # grab() parses the frame without decoding it; the full decode (retrieve) is paid
-        # only on frames we actually track — a large saving at 60 fps with stride 4.
+        # only on frames we actually track, a large saving at 60 fps with stride 4.
         if not cap.grab():
             break
 
         frame_id += 1
 
         record_b1 = (frame_id % analyze_every_n_frames == 0)
-        do_track = (frame_id % track_stride == 0) or record_b1
+        do_track = frame_id % track_stride == 0
         if not do_track:
             continue
 
@@ -123,7 +128,8 @@ def ultralytics_pedestrian_tracking_with_imgsave(video_path, analyze_interval_se
             persist=True,
             tracker=tracker_cfg,
             classes=[target_cls],
-            half=use_half,
+            **NMS,
+            **precision(device),
             verbose=False,
         )
 
@@ -134,9 +140,9 @@ def ultralytics_pedestrian_tracking_with_imgsave(video_path, analyze_interval_se
         if boxes.id is None:
             continue
 
-        for box, track_id in zip(boxes.xyxy, boxes.id):
-            x1, y1, x2, y2 = box.cpu().numpy().astype(int)
-            track_id = int(track_id.cpu().numpy())
+        for (x1, y1, x2, y2), track_id in zip(boxes.xyxy.cpu().numpy().astype(int),
+                                              boxes.id.cpu().numpy()):
+            track_id = int(track_id)
 
             row = {
                 "frame_id": frame_id,
@@ -170,7 +176,11 @@ def ultralytics_pedestrian_tracking_with_imgsave(video_path, analyze_interval_se
                     person_dir = os.path.join(pedestrian_img_dir, f"id_{track_id}")
                     os.makedirs(person_dir, exist_ok=True)
                     img_path = os.path.join(person_dir, f"frame_{frame_id}.png")
-                    cv2.imwrite(img_path, crop)
+                    # cv2.imwrite fails silently on non-ASCII Windows paths.
+                    encoded, png = cv2.imencode(".png", crop)
+                    if not encoded:
+                        raise OSError(f"Could not encode {img_path}")
+                    Path(img_path).write_bytes(png.tobytes())
                     saved_frames[track_id].append(frame_id)
 
     cap.release()

@@ -1,6 +1,6 @@
 """A component predictor cannot bypass its detector family's validity policy."""
-from pathlib import Path
 import sys
+from pathlib import Path
 
 import pandas as pd
 import pytest

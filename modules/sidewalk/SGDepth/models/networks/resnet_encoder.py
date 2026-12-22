@@ -20,7 +20,7 @@ class ResnetEncoder(nn.Module):
         if num_layers not in RESNETS:
             raise ValueError(f"{num_layers} is not a valid number of resnet layers")
 
-        self.encoder = RESNETS[num_layers](pretrained)
+        self.encoder = RESNETS[num_layers](weights="DEFAULT" if pretrained else None)
 
         # Up until this point self.encoder handles 3 input channels.
         # For pose estimation we want to use two input images,

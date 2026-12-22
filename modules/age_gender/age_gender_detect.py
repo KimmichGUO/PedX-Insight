@@ -10,8 +10,7 @@ upgrade) with a dependency-light two-stage approach:
   2. Age + gender: InsightFace's genderage.onnx (~1.3 MB, extracted from
      buffalo_l.zip on github.com/deepinsight/insightface releases). Input is a
      96x96 aligned face crop; output is [female_logit, male_logit, age/100].
-     Loaded via cv2.dnn.readNetFromONNX, with an onnxruntime fallback ONLY if
-     cv2.dnn cannot load the model.
+     Loaded with cv2.dnn.readNetFromONNX.
 
 Input path convention (works WITHOUT the video, which is deleted after
 analysis): analysis_results/<video_name>/pedestrian_img/id_<track_id>/*.png
@@ -26,15 +25,17 @@ Weights are cached under modules/age_gender/weights/ and auto-downloaded on
 first use if absent.
 """
 
-import os
 import csv
+import hashlib
+import os
 import statistics
 import urllib.request
 import zipfile
 from collections import Counter
 
-import numpy as np
 import cv2
+import numpy as np
+
 from modules.paths import RESULTS_ROOT
 
 WEIGHTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "weights")
@@ -45,6 +46,10 @@ YUNET_URL = ("https://github.com/opencv/opencv_zoo/raw/main/models/"
              "face_detection_yunet/face_detection_yunet_2023mar.onnx")
 BUFFALO_L_URL = ("https://github.com/deepinsight/insightface/releases/"
                  "download/v0.7/buffalo_l.zip")
+
+# (size in bytes, sha256) of the model files
+YUNET_DIGEST = (232589, "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4")
+GENDERAGE_DIGEST = (1322532, "4fde69b1c810857b88c64a335084f1c3fe8f01246c9a191b48c7bb756d6652fb")
 
 # YuNet score threshold. The default 0.9 is tuned for webcam-quality faces and
 # misses small blurry dashcam/street-cam faces; 0.6 keeps precision acceptable
@@ -63,13 +68,24 @@ UPSCALE_MAX_FACTOR = 4.0
 GENDERAGE_INPUT_SIZE = 96  # genderage.onnx expects a 96x96 aligned face crop
 
 
+def _install(tmp, path, digest):
+    """Rename a finished download to `path` if its size and hash match."""
+    size, sha256 = digest
+    with open(tmp, "rb") as f:
+        actual = hashlib.file_digest(f, "sha256").hexdigest()
+    if os.path.getsize(tmp) != size or actual != sha256:
+        os.remove(tmp)
+        raise RuntimeError(f"[age_gender] {os.path.basename(path)}: size or sha256 of the "
+                           "download does not match the expected file")
+    os.replace(tmp, path)
+
+
 def ensure_weights(weights_dir=None):
     """Download missing model weights into `weights_dir` (idempotent).
 
-    YuNet is fetched directly from the opencv_zoo repo. genderage.onnx ships
-    only inside InsightFace's buffalo_l.zip release asset (~275 MB), so that
-    zip is streamed to memory-backed storage and only the ~1.3 MB member is
-    extracted.
+    YuNet is fetched directly from the opencv_zoo repo. genderage.onnx ships only inside
+    InsightFace's buffalo_l.zip release asset (~275 MB), from which the ~1.3 MB member is
+    extracted. A file gets its final name only after its size and hash were checked.
     Returns (yunet_path, genderage_path).
     """
     weights_dir = weights_dir or WEIGHTS_DIR
@@ -81,12 +97,13 @@ def ensure_weights(weights_dir=None):
         print(f"[age_gender] downloading YuNet face detector -> {yunet_path}")
         tmp = yunet_path + ".part"
         urllib.request.urlretrieve(YUNET_URL, tmp)
-        os.replace(tmp, yunet_path)
+        _install(tmp, yunet_path, YUNET_DIGEST)
 
     if not os.path.isfile(genderage_path):
         print("[age_gender] downloading buffalo_l.zip (~275 MB) to extract "
               f"genderage.onnx -> {genderage_path}")
         tmp_zip = genderage_path + ".zip.part"
+        tmp = genderage_path + ".part"
         urllib.request.urlretrieve(BUFFALO_L_URL, tmp_zip)
         try:
             with zipfile.ZipFile(tmp_zip) as zf:
@@ -94,45 +111,14 @@ def ensure_weights(weights_dir=None):
                 # under a buffalo_l/ prefix; accept both.
                 member = next(n for n in zf.namelist()
                               if n.endswith("genderage.onnx"))
-                with zf.open(member) as src, open(genderage_path, "wb") as dst:
+                with zf.open(member) as src, open(tmp, "wb") as dst:
                     dst.write(src.read())
         finally:
             if os.path.isfile(tmp_zip):
                 os.remove(tmp_zip)
+        _install(tmp, genderage_path, GENDERAGE_DIGEST)
 
     return yunet_path, genderage_path
-
-
-class _GenderAgeNet:
-    """genderage.onnx via cv2.dnn, falling back to onnxruntime only if
-    cv2.dnn cannot load the model (per the module contract)."""
-
-    def __init__(self, model_path):
-        self._session = None
-        self._net = None
-        try:
-            self._net = cv2.dnn.readNetFromONNX(model_path)
-        except cv2.error as cv_err:
-            try:
-                import onnxruntime  # noqa: F401  (fallback only)
-            except ImportError as e:
-                raise RuntimeError(
-                    f"cv2.dnn could not load {model_path} ({cv_err}) and "
-                    "onnxruntime is not installed as a fallback."
-                ) from e
-            self._session = onnxruntime.InferenceSession(
-                model_path, providers=["CPUExecutionProvider"])
-            self._input_name = self._session.get_inputs()[0].name
-
-    def predict(self, blob):
-        """blob: NCHW float32 (1,3,96,96). Returns 1-D array
-        [female_logit, male_logit, age/100]."""
-        if self._net is not None:
-            self._net.setInput(blob)
-            out = self._net.forward()
-        else:
-            out = self._session.run(None, {self._input_name: blob})[0]
-        return np.asarray(out).reshape(-1)
 
 
 def _make_face_detector(yunet_path):
@@ -194,7 +180,9 @@ def predict_age_gender(image_path, detector, net):
     Returns (age_years:int, gender:str) or (None, None) when the image is
     unreadable or contains no detectable face.
     """
-    crop = cv2.imread(image_path)
+    # cv2.imread fails on non-ASCII Windows paths.
+    data = np.fromfile(image_path, np.uint8)
+    crop = cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None
     if crop is None:
         return None, None
     bbox = detect_best_face(detector, crop)
@@ -206,7 +194,8 @@ def predict_age_gender(image_path, detector, net):
     blob = cv2.dnn.blobFromImage(
         aligned, 1.0, (GENDERAGE_INPUT_SIZE, GENDERAGE_INPUT_SIZE),
         (0.0, 0.0, 0.0), swapRB=True)
-    pred = net.predict(blob.astype(np.float32))
+    net.setInput(blob.astype(np.float32))
+    pred = np.asarray(net.forward()).reshape(-1)
     if pred.shape[0] < 3:
         return None, None
 
@@ -239,7 +228,7 @@ def run_age_gender(video_path, img_root=None, output_csv_path=None):
     if os.path.isdir(img_root):
         yunet_path, genderage_path = ensure_weights()
         detector = _make_face_detector(yunet_path)
-        net = _GenderAgeNet(genderage_path)
+        net = cv2.dnn.readNetFromONNX(genderage_path)
 
         for person_id in sorted(os.listdir(img_root)):
             person_folder = os.path.join(img_root, person_id)

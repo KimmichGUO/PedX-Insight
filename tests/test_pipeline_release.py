@@ -7,10 +7,11 @@ artifact lives under pytest's temporary directory rather than the published tree
 import csv
 import json
 import os
-from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pandas as pd
@@ -19,8 +20,8 @@ import pytest
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
-from modules import pipeline, quality  # noqa: E402
-from scripts.build_release import build_release, release_metric_validity  # noqa: E402
+from modules import pipeline, quality
+from scripts.build_release import build_release, release_metric_validity
 
 
 def write_csv(path, columns, rows=()):
@@ -44,7 +45,7 @@ def toy_pipeline(tmp_path, monkeypatch):
     monkeypatch.setattr(pipeline, 'PROFILES', {'toy': tuple(stages)})
     monkeypatch.setattr(pipeline, 'git_state', lambda: ('synthetic-commit', False))
     import modules.provenance as provenance
-    monkeypatch.setattr(provenance, 'weights_manifest', lambda: {})
+    monkeypatch.setattr(provenance, 'weights_manifest', dict)
     repo = tmp_path / 'source-code'
     repo.mkdir()
     (repo / 'main.py').write_text('# offline runner fixture\n', encoding='utf-8')
@@ -225,7 +226,7 @@ def complete_results_tree(root, *, legacy=False):
         'total_vehicles': 2, 'top3_vehicles': 'car', 'main_weather': 'rain'}
     write_csv(folder / '[A1]video_info.csv', ['metric', 'value'],
               [{'metric': key, 'value': value} for key, value in metrics.items()])
-    person = {key: None for key in PEDESTRIAN_COLUMNS}
+    person = dict.fromkeys(PEDESTRIAN_COLUMNS)
     person.update(track_id=1, crossed=True, risky_crossing=1, run_red_light=0,
                   crosswalk_use_or_not=1, phone_using=0, age=30, gender='unknown',
                   weather='rain', daytime=0, walking_speed_mps=1.2, crossing_speed_mps=1.1)
@@ -292,7 +293,7 @@ def test_complete_release_passes_visualizer_validator_without_database(tmp_path,
         pytest.skip('Sibling Visualizer and Node are needed for cross-repository validation')
     result = subprocess.run([node, str(visualizer / 'scripts' / 'publish-release.js'),
         '--csv-dir', str(output), '--validate-only'], capture_output=True, text=True,
-        encoding='utf-8', timeout=30, env=dict(os.environ, DATABASE_URL='invalid://must-not-connect'))
+        encoding='utf-8', timeout=30, env=dict(os.environ, DATABASE_URL='invalid://must-not-connect'), check=False)
     assert result.returncode == 0, result.stdout + result.stderr
     validated = json.loads(result.stdout.strip().splitlines()[-1])
     assert validated['validated'] is True and validated['dataset_release_id'] == manifest['dataset_release_id']
@@ -311,7 +312,8 @@ def test_legacy_only_release_fails_without_activation_manifest(tmp_path, monkeyp
 
 def test_malformed_policy_and_missing_admin_fail_closed(tmp_path):
     import pandas as pd
-    from modules.quality import apply_metric_policy, stable_city_id, metric_validity
+
+    from modules.quality import apply_metric_policy, metric_validity, stable_city_id
     assert stable_city_id('London', 'GB', pd.NA) == 'place:gb:unknown:london'
     frame = pd.DataFrame([{'eligible_for_comparison': True, 'metric_validity': raw,
                            'risky_crossing': 1} for raw in ('[]', '{"risky_crossing":"validated"}')])
@@ -444,17 +446,23 @@ def test_changed_inputs_during_execution_cannot_be_complete(toy_pipeline, target
 
 
 def test_crop_directory_is_archived_and_hash_verified(tmp_path, monkeypatch):
-    stages = {'id_img': ((), ('pedestrian_img',))}
+    tracks = '[B1]tracked_pedestrians.csv'
+    stages = {'id_img': ((), (tracks, 'pedestrian_img'))}
     monkeypatch.setattr(pipeline, 'STAGES', stages)
     monkeypatch.setattr(pipeline, 'PROFILES', {'toy-crops': ('id_img',)})
     import modules.provenance as provenance
-    monkeypatch.setattr(provenance, 'weights_manifest', lambda: {})
-    repo = tmp_path / 'repo'; repo.mkdir()
-    video = tmp_path / 'City1_video.mp4'; video.write_bytes(b'fixture')
+    monkeypatch.setattr(provenance, 'weights_manifest', dict)
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    video = tmp_path / 'City1_video.mp4'
+    video.write_bytes(b'fixture')
     folder = tmp_path / 'results' / video.stem
-    crops = folder / 'pedestrian_img'; crops.mkdir(parents=True)
+    crops = folder / 'pedestrian_img'
+    crops.mkdir(parents=True)
     (crops / 'obsolete.png').write_bytes(b'old person')
+    columns = ['track_id', 'frame_id', 'timestamp', 'x1', 'y1', 'x2', 'y2']
     def runner(*args, **kwargs):
+        write_csv(folder / tracks, columns, [dict.fromkeys(columns, 1)])
         crops.mkdir()
         (crops / 'new.png').write_bytes(b'new person')
         return SimpleNamespace(returncode=0)
@@ -603,3 +611,197 @@ def test_bound_model_provenance_tampering_fails_without_release_manifest(tmp_pat
         build_release(output, results_root=fixture.results, mapping_path=fixture.mapping, skip_stats=True)
     assert (output / '.failed.json').is_file()
     assert not (output / 'release_manifest.json').exists()
+
+
+def test_every_stage_declares_the_files_it_reads():
+    """Stages run concurrently, so an undeclared input would be a race."""
+    import ast
+    root = Path(pipeline.__file__).resolve().parents[1]
+    main_source = (root / 'main.py').read_text(encoding='utf-8')
+    entry = dict(re.findall(r'args\.mode == "(\w+)":\s*(?:#.*\n\s*)*from ([\w.]+) import', main_source))
+    entry['sidewalk'] = 'modules.sidewalk.sidewalk_detect'
+    owner = {name.split(']')[0] + ']': mode for mode, (_, outputs) in pipeline.STAGES.items()
+             for name in outputs if name.startswith('[')}
+
+    def codes(module, seen):
+        path = root / (module.replace('.', '/') + '.py')
+        if module in seen or not path.is_file():
+            return set()
+        seen.add(module)
+        found = set()
+        for node in ast.walk(ast.parse(path.read_text(encoding='utf-8-sig'))):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and len(node.value) < 80:
+                found.update(re.findall(r'\[[A-Z]\d+\](?=\w)', node.value))
+            # Helpers count as part of the stage. Another stage's module only lends functions.
+            if isinstance(node, ast.ImportFrom) and (node.module or '').startswith('modules.') \
+                    and node.module not in {*entry.values(), 'modules.pipeline', 'modules.provenance', 'modules.quality'}:
+                found |= codes(node.module, seen)
+        return found
+
+    undeclared = {}
+    for mode in pipeline.STAGES:
+        assert mode in entry
+        reads = {owner[code] for code in codes(entry[mode], set()) if code in owner}
+        missing = reads - set(pipeline.build_plan(mode))
+        if missing:
+            undeclared[mode] = sorted(missing)
+    assert not undeclared
+
+
+def test_workers_overlap_independent_stages_and_keep_dependencies(toy_pipeline):
+    import threading
+    fixture = toy_pipeline
+    both = threading.Barrier(2, timeout=10)
+    finished = []
+
+    def runner(command, **kwargs):
+        mode = command[command.index('--mode') + 1]
+        assert set(fixture.stages[mode][0]) <= set(finished)
+        assert kwargs['env']['PYTHONUTF8'] == '1'
+        if mode in {'seed', 'independent'}:
+            both.wait()     # only passes when the two stages run at the same time
+        result = fixture.runner(command, **kwargs)
+        finished.append(mode)
+        return result
+
+    manifest = pipeline.execute_pipeline(fixture.video, 'toy', runner=runner, workers=2,
+                                         results_root=fixture.results, repo=fixture.repo)
+    assert manifest['status'] == 'complete' and manifest['workers'] == 2
+    assert set(finished) == set(fixture.stages)
+    assert not (fixture.folder / '.pipeline_children').exists()
+
+
+def test_two_interruptions_keep_every_completed_stage(toy_pipeline):
+    fixture = toy_pipeline
+    assets = fixture.folder / '[A0]model_assets.json'
+
+    def interrupted_at(stop):
+        def runner(command, **kwargs):
+            if command[command.index('--mode') + 1] == stop:
+                raise KeyboardInterrupt
+            result = fixture.runner(command, **kwargs)
+            assets.write_text(json.dumps({'written by': len(fixture.calls)}), encoding='utf-8')
+            return result
+        return runner
+
+    last = list(fixture.stages)[-1]
+    with pytest.raises(KeyboardInterrupt):
+        pipeline.execute_pipeline(fixture.video, 'toy', runner=interrupted_at(last),
+                                  results_root=fixture.results, repo=fixture.repo)
+    assert len(fixture.calls) == len(fixture.stages) - 1
+    first_manifest = pipeline.read_manifest(fixture.folder)
+    assert first_manifest['status'] == 'interrupted'
+    # A second run that stops before it reaches any stage must not forget the first one.
+    first_manifest['carried_stages'], first_manifest['stages'] = first_manifest['stages'], {}
+    pipeline.atomic_json(fixture.folder / pipeline.MANIFEST_NAME, first_manifest)
+    fixture.calls.clear()
+    manifest = fixture.execute(resume=True)
+    assert manifest['status'] == 'complete'
+    assert fixture.calls == [last]
+    assert 'carried_stages' not in manifest
+
+
+def test_resuming_one_branch_keeps_a_complete_video_complete(toy_pipeline):
+    fixture = toy_pipeline
+    first = fixture.execute()
+    fixture.calls.clear()
+    second = pipeline.execute_pipeline(fixture.video, 'independent', runner=fixture.runner, resume=True,
+                                       results_root=fixture.results, repo=fixture.repo)
+    assert fixture.calls == []
+    assert second['status'] == 'complete' and set(second['stages']) == set(fixture.stages)
+    assert second['run_id'] == first['run_id'] and second['profile'] == first['profile']
+    # Replacing an input makes everything derived from it incomplete.
+    (fixture.folder / fixture.stages['seed'][1][0]).unlink()
+    third = pipeline.execute_pipeline(fixture.video, 'seed', runner=fixture.runner, resume=True,
+                                      results_root=fixture.results, repo=fixture.repo)
+    assert fixture.calls == ['seed']
+    assert third['status'] == 'partial' and set(third['stages']) == {'seed', 'independent'}
+
+
+def test_tracked_pedestrians_without_crops_fail(tmp_path):
+    rows = [{'track_id': 1}]
+    write_csv(tmp_path / '[B1]tracked_pedestrians.csv', ['track_id'], rows)
+    (tmp_path / 'pedestrian_img').mkdir()
+    with pytest.raises(ValueError, match='no crop'):
+        pipeline._check_crops(tmp_path)
+    (tmp_path / 'pedestrian_img' / 'a.png').write_bytes(b'png')
+    pipeline._check_crops(tmp_path)
+    write_csv(tmp_path / '[B1]tracked_pedestrians.csv', ['track_id'], [])
+    (tmp_path / 'pedestrian_img' / 'a.png').unlink()
+    pipeline._check_crops(tmp_path)
+
+
+def test_a_reader_delays_a_manifest_write_instead_of_ending_the_run(tmp_path):
+    import threading
+    path = tmp_path / 'manifest.json'
+    pipeline.atomic_json(path, {'value': 1})
+    stream = open(path, encoding='utf-8')
+    closing = threading.Timer(0.3, stream.close)
+    closing.start()
+    pipeline.atomic_json(path, {'value': 2})
+    closing.join()
+    assert json.loads(path.read_text(encoding='utf-8')) == {'value': 2}
+
+
+def test_concurrent_stages_keep_all_model_references(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from modules import provenance
+    monkeypatch.setattr(provenance, '_HASH_CACHE', tmp_path / 'cache.json')
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(lambda i: provenance.record_model_reference(tmp_path, f'role{i}', 'model'), range(24)))
+    assert len(json.loads((tmp_path / '[A0]model_assets.json').read_text(encoding='utf-8'))) == 24
+
+
+def test_only_the_latest_run_of_a_mode_defines_the_code_version(tmp_path):
+    from modules import provenance
+    columns = ['mode', 'finished_utc', 'git_sha', 'git_dirty']
+    old = [{'mode': m, 'finished_utc': '2026-01-01', 'git_sha': 'a', 'git_dirty': False} for m in 'xy']
+    new = [{'mode': m, 'finished_utc': '2026-02-01', 'git_sha': 'b', 'git_dirty': False} for m in 'xy']
+    write_csv(tmp_path / '[A0]provenance.csv', columns, old + new[:1])
+    assert provenance.summarize(tmp_path) == ('b', True)
+    write_csv(tmp_path / '[A0]provenance.csv', columns, old + new)
+    assert provenance.summarize(tmp_path) == ('b', False)
+
+
+def test_git_state_is_unknown_outside_a_checkout(tmp_path, monkeypatch):
+    from modules import provenance
+    monkeypatch.delenv('PEDX_IMMUTABLE_SOURCE_REVISION', raising=False)
+    monkeypatch.setenv('GIT_CEILING_DIRECTORIES', str(tmp_path.parent))
+    monkeypatch.setattr(provenance, 'REPO', tmp_path)
+    assert provenance.git_state() == (None, None)
+
+
+@pytest.mark.parametrize('mode', ['daytime', 'id_img'])
+def test_missing_video_leaves_finished_results_untouched(tmp_path, monkeypatch, mode):
+    import main
+    folder = tmp_path / 'gone'
+    folder.mkdir()
+    pipeline.atomic_json(folder / pipeline.MANIFEST_NAME, {'status': 'complete'})
+    write_csv(folder / '[B1]tracked_pedestrians.csv', ['track_id'], [{'track_id': 1}])
+    before = {path.name: path.read_bytes() for path in folder.iterdir()}
+    monkeypatch.setattr(pipeline, 'RESULTS_ROOT', str(tmp_path))
+    monkeypatch.setattr(sys, 'argv', ['main.py', '--mode', mode, '--source_video_path', str(tmp_path / 'gone.mp4')])
+    with pytest.raises(SystemExit) as stopped:
+        main.main()
+    assert stopped.value.code == 1
+    assert {path.name: path.read_bytes() for path in folder.iterdir()} == before
+
+
+def test_a_locked_video_does_not_end_a_folder_run(tmp_path, monkeypatch, capsys):
+    import main
+    for name in ('a.mp4', 'b.mp4'):
+        (tmp_path / name).write_bytes(b'video')
+    tried = []
+
+    def execute(video, *args, **kwargs):
+        tried.append(Path(video).name)
+        if len(tried) == 1:
+            raise RuntimeError('already owned by another process')
+        return {'status': 'complete'}
+    monkeypatch.setattr(pipeline, 'execute_pipeline', execute)
+    monkeypatch.setattr(sys, 'argv', ['main.py', '--mode', 'mul_all', '--source_video_path', str(tmp_path)])
+    with pytest.raises(SystemExit) as stopped:
+        main.main()
+    assert stopped.value.code == 1 and tried == ['a.mp4', 'b.mp4']
+    assert 'a.mp4' in capsys.readouterr().out

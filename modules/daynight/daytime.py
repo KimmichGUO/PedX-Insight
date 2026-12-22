@@ -1,52 +1,44 @@
+import math
 import os
 import re
+from collections import Counter
+
 import cv2
 import numpy as np
 import pandas as pd
-import math
-from datetime import datetime
-from collections import Counter
+
+from modules.frames import SampledFrames, frame_rate
+from modules.mapping_utils import clean_mapping, find_city_in_mapping
 from modules.paths import RESULTS_ROOT
 
+# Solar declination is evaluated for 21 March (day 80), so the prior depends on latitude only.
+EQUINOX_DAY = 80
 
-def _solar_noon_elevation(video_name, analyze_date=None):
-    """Solar-elevation prior for the video's city (from mapping.csv lat) on the analysis date.
 
-    Returns the sun's elevation angle (deg) at local solar noon, or None if the city
-    cannot be resolved. This is a per-video location/date prior only (we have no per-frame
-    wall-clock time), so it gently biases the absolute brightness anchors rather than
-    deciding labels on its own.
+def _solar_noon_elevation(video_name):
+    """Solar elevation (deg) at local noon on the equinox for the video's city.
+
+    The latitude comes from mapping.csv. Returns None when the city or its latitude is unknown.
     """
     try:
-        # City = filename token before the first underscore with trailing digits stripped
-        # (e.g. "Berlin1_ORPGr4m2-Sw" -> "Berlin").
-        city = re.sub(r"\d+$", "", str(video_name).split("_")[0]).strip()
+        # Folder names are "<City><n>_<video id>". The id can contain underscores.
+        prefix, _, link = str(video_name).partition("_")
+        city = re.sub(r"\d+$", "", prefix).strip()
         if not city:
             return None
-        # Resolve mapping.csv relative to the repo root (…/modules/daynight/daytime.py -> repo),
-        # falling back to the current working directory used by main.py.
         here = os.path.dirname(os.path.abspath(__file__))
-        candidates = [
-            os.path.join(here, "..", "..", "mapping.csv"),
-            os.path.join(os.getcwd(), "mapping.csv"),
-            "mapping.csv",
-        ]
+        candidates = [os.path.join(here, "..", "..", "mapping.csv"), "mapping.csv"]
         mapping_path = next((p for p in candidates if os.path.exists(p)), None)
         if mapping_path is None:
             return None
-        m = pd.read_csv(mapping_path)
-        row = m[m["city"].astype(str).str.lower() == city.lower()]
-        if row.empty:
+        row = find_city_in_mapping(city, link or None, clean_mapping(pd.read_csv(mapping_path)))
+        if row is None:
             return None
-        lat = float(row.iloc[0]["lat"])
-        # Deterministic fallback: a fixed equinox (Mar 21, solar declination ~0) instead of
-        # datetime.now(), so with no date the prior is a stable function of latitude only and
-        # re-running the same video always yields the same labels. (2001 is non-leap: day 80.)
-        d = analyze_date or datetime(2001, 3, 21)
-        n = d.timetuple().tm_yday
-        # Cooper's approximation of solar declination for day-of-year n.
-        decl = 23.45 * math.sin(math.radians(360.0 * (284 + n) / 365.0))
-        # Elevation at local solar noon for this latitude/date.
+        lat = float(row["lat"])
+        if not math.isfinite(lat):
+            return None
+        # Cooper's approximation of solar declination.
+        decl = 23.45 * math.sin(math.radians(360.0 * (284 + EQUINOX_DAY) / 365.0))
         return round(90.0 - abs(lat - decl), 2)
     except Exception:
         return None
@@ -69,53 +61,30 @@ def run_daytime_detection(video_path, brightness_threshold=100, analyze_interval
         pd.DataFrame(columns=out_cols).to_csv(output_csv_path, index=False)
         return
 
-    raw_fps = cap.get(cv2.CAP_PROP_FPS)
-    fps = math.ceil(raw_fps) if raw_fps > 0 else 30
+    fps = math.ceil(frame_rate(cap))
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    # max(1, ...) is essential: without it a 0 fps report makes interval_frames == 0 and the
-    # `frame_id += interval_frames` loop below never advances, hanging the process forever.
     interval_frames = max(1, int(analyze_interval_sec * fps))
 
     # --- Pass 1: sample one brightness value per interval block ---------------------------------
-    blocks = []  # (start_frame, end_frame, avg_brightness or NaN)
-    last_avg_brightness = None
-    frame_id = 0
-    while frame_id < total_frames:
-        cap.set(cv2.CAP_PROP_POS_FRAMES, frame_id)
-        ret, frame = cap.read()
-        if not ret:
-            avg_brightness = last_avg_brightness if last_avg_brightness is not None else float("nan")
-        else:
+    brightness = {}
+    frames = SampledFrames(cap, interval_frames)
+    for position, frame in frames:
+        if frame is not None:
             hsv_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-            avg_brightness = float(np.mean(hsv_frame[:, :, 2]))
-            last_avg_brightness = avg_brightness
-        start_f = int(frame_id)
-        end_f = min(int(frame_id) + int(interval_frames), int(total_frames))
-        blocks.append((start_f, end_f, avg_brightness))
-        frame_id += interval_frames
+            brightness[position] = float(np.mean(hsv_frame[:, :, 2]))
     cap.release()
+    # Containers without a usable frame count report 0 or less.
+    if total_frames <= 0:
+        total_frames = frames.frames_read
+    # (start_frame, end_frame, avg_brightness or NaN when the sample could not be decoded)
+    blocks = [(start, min(start + interval_frames, total_frames), brightness.get(start, float("nan")))
+              for start in range(0, total_frames, interval_frames)]
 
-    # FIX #20: replace the single global brightness cutoff (which mislabels a lit night as "Day"
-    # and an overcast day as "Evening") with a 3-class {Day, Evening, Night} decision that combines
-    # (a) per-video brightness normalization — each frame's position within THIS video's own
-    # brightness distribution, so an overcast day still reads brighter than its own night; with
-    # (b) absolute pixel-value anchors nudged by a solar-elevation prior from the city's lat/lon
-    # (mapping.csv) and the analysis date, so an all-dark video isn't uniformly called "Day"; then
-    # (c) majority-vote temporal smoothing to remove single-sample flicker.
-    #
-    # Date for the solar prior: the video file's mtime when the file exists (a stable
-    # proxy for when the footage was fetched, identical across re-runs of the same file),
-    # never the wall-clock analysis date — otherwise the Day/Evening/Night anchors would
-    # drift with the season the pipeline happens to run in. When the file is gone
-    # (videos are deleted after analysis), _solar_noon_elevation falls back to a fixed
-    # equinox so the prior depends on latitude only.
-    analyze_date = None
-    try:
-        if os.path.exists(video_path):
-            analyze_date = datetime.fromtimestamp(os.path.getmtime(video_path))
-    except (OSError, OverflowError, ValueError):
-        analyze_date = None
-    solar_elev = _solar_noon_elevation(video_name, analyze_date=analyze_date)
+    # A single global brightness cutoff labels a lit night as "Day" and an overcast day as
+    # "Evening". The 3-class decision combines (a) the sample's position in this video's own
+    # brightness range with (b) absolute anchors nudged by the solar-elevation prior, then
+    # (c) smooths by majority vote.
+    solar_elev = _solar_noon_elevation(video_name)
 
     bright = np.array([b for (_, _, b) in blocks], dtype=float)
     finite = bright[np.isfinite(bright)]
@@ -148,12 +117,12 @@ def run_daytime_detection(video_path, brightness_threshold=100, analyze_interval
     abs_score = np.clip((bright - night_anchor) / max(day_anchor - night_anchor, 1e-6), 0.0, 1.0)
 
     # Absolute band dominates (keeps an all-dark video out of "Day"); relative position refines
-    # within-video contrast. NaN brightness -> neutral "Evening".
+    # within-video contrast. NaN brightness gives no label.
     score = 0.65 * abs_score + 0.35 * rel
 
     def _label(s):
         if not np.isfinite(s):
-            return "Evening"
+            return None
         if s < 0.35:
             return "Night"
         if s < 0.60:
@@ -166,8 +135,8 @@ def run_daytime_detection(video_path, brightness_threshold=100, analyze_interval
     smoothed = []
     n = len(raw_labels)
     for i in range(n):
-        window = raw_labels[max(0, i - 2):min(n, i + 3)]
-        smoothed.append(Counter(window).most_common(1)[0][0])
+        window = [label for label in raw_labels[max(0, i - 2):min(n, i + 3)] if label]
+        smoothed.append(Counter(window).most_common(1)[0][0] if raw_labels[i] else None)
 
     # --- Pass 2: expand each block back to its native frames ------------------------------------
     results = []

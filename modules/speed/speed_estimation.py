@@ -21,11 +21,14 @@ flagged reliable). Honesty: within-video/relative speed is trustworthy; absolute
 cross-city m/s is approximate on uncalibrated monocular video -> gate on `reliable`.
 """
 
+import math
 import os
 import re
-import math
+
 import numpy as np
 import pandas as pd
+
+from modules.mapping_utils import clean_mapping, find_city_in_mapping
 from modules.paths import RESULTS_ROOT
 
 DEFAULT_HEIGHT_M = 1.70
@@ -71,14 +74,14 @@ def _city_from_video_name(video_name):
 
 def _resolve_assumed_height_m(video_name, mapping_csv):
     city = _city_from_video_name(video_name)
+    link = video_name.partition("_")[2]
     if mapping_csv and os.path.exists(mapping_csv):
         try:
-            mp = pd.read_csv(mapping_csv)
-            match = mp.loc[mp["city"] == city, "avg_height"].dropna()
-            if not match.empty:
-                h_m = float(match.iloc[0]) / 100.0
+            row = find_city_in_mapping(city, link, clean_mapping(pd.read_csv(mapping_csv)))
+            if row is not None and pd.notna(row["avg_height"]):
+                h_m = float(row["avg_height"]) / 100.0
                 if MIN_PLAUSIBLE_HEIGHT_M <= h_m <= MAX_PLAUSIBLE_HEIGHT_M:
-                    return h_m, f"height_prior:{city}"
+                    return h_m, f"height_prior:{row['city']}"
         except Exception as e:
             print(f"[speed][warn] could not read avg_height for {city}: {e}")
     return DEFAULT_HEIGHT_M, "height_prior:default"
@@ -86,12 +89,39 @@ def _resolve_assumed_height_m(video_name, mapping_csv):
 
 def _rolling_median(a, w=3):
     a = np.asarray(a, dtype=float)
-    if w < 3 or len(a) < w:
-        return a
     half = w // 2
+    if w < 3 or len(a) < 2 * half + 1:
+        return a
     out = a.copy()
-    for i in range(half, len(a) - half):
-        out[i] = np.median(a[i - half:i + half + 1])
+    if half == 1:
+        x, y, z = a[:-2], a[1:-1], a[2:]
+        out[1:-1] = np.maximum(np.minimum(x, y), np.minimum(np.maximum(x, y), z))
+    else:
+        windows = np.lib.stride_tricks.sliding_window_view(a, 2 * half + 1)
+        out[half:-half] = np.median(windows, axis=1)
+    return out
+
+
+def chord_speeds(t, x, y, scale, valid, span_s=1.0):
+    """Speed in m/s of each step, from the displacement over about `span_s` seconds.
+
+    A single step is shorter than a tenth of a second on dense tracks, where one pixel of
+    box jitter already reads as walking. Step i joins samples i and i + 1; `scale` (px/m)
+    and `valid` have one entry per step. A window stays inside its run of valid steps.
+    Invalid steps are NaN.
+    """
+    out = np.full(len(t) - 1, np.nan)
+    edges = np.flatnonzero(np.diff(np.r_[False, valid, False].astype(np.int8)))
+    for first, last in zip(edges[::2], edges[1::2]):     # samples first..last
+        ts = t[first:last + 1]
+        middle = 0.5 * (ts[:-1] + ts[1:])
+        begin = np.clip(middle - span_s / 2, ts[0], max(ts[0], ts[-1] - span_s))
+        steps = np.arange(last - first)
+        # 2 ms tolerance: timestamps are rounded to 3 decimals.
+        a = np.minimum(np.searchsorted(ts, begin - 0.002, side="left"), steps) + first
+        b = np.maximum(np.searchsorted(ts, begin + span_s + 0.002, side="right") - 1,
+                       steps + 1) + first
+        out[first:last] = np.hypot(x[b] - x[a], y[b] - y[a]) / scale[first:last] / (t[b] - t[a])
     return out
 
 
@@ -161,21 +191,100 @@ def _lane_scale_px_per_m(lane_csv):
         d = pd.read_csv(lane_csv)
     except Exception:
         return None
-    widths = []
-    for _, r in d.iterrows():
-        # bottom of frame = the endpoint with the larger y on each lane line
-        lx = r["left_x1"] if r["left_y1"] >= r["left_y2"] else r["left_x2"]
-        rx = r["right_x1"] if r["right_y1"] >= r["right_y2"] else r["right_x2"]
-        # lane_detection writes all-zero coords for an undetected side; a one-sided row
-        # would contribute |rx - 0| as if it were a real lane width. Require BOTH sides.
-        if lx == 0 or rx == 0:
-            continue
-        wpx = abs(float(rx) - float(lx))
-        if wpx > 5:
-            widths.append(wpx)
-    if not widths:
+    if d.empty:
+        return None
+    # bottom of frame = the endpoint with the larger y on each lane line
+    lx = np.where(d["left_y1"] >= d["left_y2"], d["left_x1"], d["left_x2"]).astype(float)
+    rx = np.where(d["right_y1"] >= d["right_y2"], d["right_x1"], d["right_x2"]).astype(float)
+    # lane_detection writes all-zero coords for an undetected side; require BOTH sides.
+    widths = np.abs(rx - lx)
+    widths = widths[(lx != 0) & (rx != 0) & (widths > 5)]
+    if not widths.size:
         return None
     return float(np.median(widths)) / ASSUMED_LANE_WIDTH_M
+
+
+def _trajectory_fps(df, output_dir):
+    """Frame rate from [B0]video_meta.csv, else from the trajectory's frame_id/timestamp."""
+    meta = os.path.join(output_dir, "[B0]video_meta.csv")
+    if os.path.exists(meta) and os.path.getsize(meta) > 0:
+        try:
+            fps = float(pd.read_csv(meta)["fps"].iloc[0])
+            if fps > 0:
+                return fps
+        except Exception:
+            pass
+    timed = df[df["timestamp"] > 0]
+    return float((timed["frame_id"] / timed["timestamp"]).median()) if len(timed) else 30.0
+
+
+def ego_static_gate(ego_csv_path, dense_df, fps):
+    """Build the camera-static test used for every kinematic step.
+
+    `ego_csv_path` is [B3]ego_motion.csv (may be missing or None), `dense_df` the
+    trajectory with frame_id, track_id, y1, y2, timestamp, and `fps` the video rate.
+    Returns `gate(frame_id) -> bool`, True when the camera is still over the interval
+    containing the step that ends at `frame_id`. The callable has the attributes
+    `regime` ("static", "forward_motion" or "unknown"), `expansion_median` (NaN when
+    unknown) and `static_flags` (bool array per expansion anchor, or None).
+
+    TWO conditions, because the two camera motions corrupt speed by different routes:
+      * expansion  -> forward/backward drive (radial flow; invisible to [B3]'s median)
+      * step_px    -> pan / lateral translation (visible to [B3])
+    Each condition reads the nearest preceding anchor. The gate returns False when that
+    anchor is older than 1 s, or when [B3] found no background points there. Frames
+    before the first expansion anchor are trusted only on a globally static video.
+    Without any expansion anchor only the translation condition applies.
+    """
+    step_frames = step_px = step_known = None
+    if ego_csv_path and os.path.exists(ego_csv_path) and os.path.getsize(ego_csv_path) > 0:
+        try:
+            e = pd.read_csv(ego_csv_path)
+            if not e.empty:
+                e = e.sort_values("frame_id")
+                step_frames = e["frame_id"].to_numpy(dtype=float)
+                step_known = (e["n_bg_points"].to_numpy() != 0 if "n_bg_points" in e.columns
+                              else np.ones(len(e), dtype=bool))
+                step_px = np.zeros(len(e))
+                step_px[step_known] = _rolling_median(
+                    e["step_px"].to_numpy(dtype=float)[step_known], 5)
+        except Exception as e:
+            print(f"[speed][warn] ego-motion read failed: {e}")
+            step_frames = None
+
+    # Smoothed per-frame expansion series. On a driving dashcam this keeps the
+    # stopped-at-the-lights intervals, which is when pedestrians cross.
+    exp_map = estimate_ego_expansion(dense_df)
+    anchors = flags = None
+    expansion_median = float("nan")
+    regime = "unknown"
+    if exp_map:
+        anchors = np.array(sorted(exp_map), dtype=float)
+        ev = np.array([exp_map[int(f)] for f in anchors], dtype=float)
+        win = EGO_SMOOTH_SAMPLES if EGO_SMOOTH_SAMPLES % 2 else EGO_SMOOTH_SAMPLES + 1
+        ev_s = _rolling_median(ev, win)
+        expansion_median = float(np.median(np.abs(ev_s)))
+        flags = np.abs(ev_s) <= EGO_STATIC_MAX_EXPANSION
+        regime = "static" if expansion_median <= EGO_STATIC_MAX_EXPANSION else "forward_motion"
+
+    def gate(frame_id):
+        frame_id = float(frame_id)
+        if step_frames is not None:
+            j = int(np.searchsorted(step_frames, frame_id, side="right")) - 1
+            if j >= 0 and (frame_id - step_frames[j] > fps or not step_known[j]
+                           or step_px[j] > EGO_STATIC_MAX_STEP_PX):
+                return False
+        if flags is None:
+            return True                      # no expansion info -> translation gate only
+        i = int(np.searchsorted(anchors, frame_id, side="right")) - 1
+        if i < 0:
+            return regime == "static"
+        return bool(frame_id - anchors[i] <= fps and flags[i])
+
+    gate.regime = regime
+    gate.expansion_median = expansion_median
+    gate.static_flags = flags
+    return gate
 
 
 def run_speed_estimation(video_path, trajectory_csv=None, mapping_csv="mapping.csv",
@@ -224,7 +333,6 @@ def run_speed_estimation(video_path, trajectory_csv=None, mapping_csv="mapping.c
     # pans fully uncompensated, and subtracting a near-zero series on static clips is
     # harmless. camera_moving remains as a reported flag only.
     ego_fx = ego_fy = None
-    ego_step_frames = ego_step_px = None
     camera_moving = False
     ego_path = os.path.join(output_dir, "[B3]ego_motion.csv")
     if os.path.exists(ego_path) and os.path.getsize(ego_path) > 0:
@@ -236,9 +344,6 @@ def run_speed_estimation(video_path, trajectory_csv=None, mapping_csv="mapping.c
                 fr = ef["frame_id"].to_numpy(dtype=float)
                 ego_fx = (fr, ef["cam_x"].to_numpy(dtype=float))
                 ego_fy = (fr, ef["cam_y"].to_numpy(dtype=float))
-                # residual translation magnitude per frame, for the second gate
-                ego_step_frames = fr
-                ego_step_px = _rolling_median(ef["step_px"].to_numpy(dtype=float), 5)
         except Exception as e:
             print(f"[speed][warn] ego-motion read failed: {e}")
 
@@ -258,52 +363,17 @@ def run_speed_estimation(video_path, trajectory_csv=None, mapping_csv="mapping.c
         try:
             sc = pd.read_csv(s2_path)
             if not sc.empty and str(sc.iloc[0].get("quality")) == "good":
-                stripe_a = float(sc.iloc[0]["a"]); stripe_b = float(sc.iloc[0]["b"])
+                stripe_a = float(sc.iloc[0]["a"])
+                stripe_b = float(sc.iloc[0]["b"])
         except Exception as e:
             print(f"[speed][warn] stripe calibration read failed: {e}")
-    scale_source = "stripe_ground_plane" if stripe_a is not None else "height_prior"
 
-    # Forward-camera gate. Build a smoothed per-frame expansion series; a step is usable
-    # only while the camera is NOT translating forward/backward. On a driving dashcam this
-    # keeps the stopped-at-the-lights intervals — exactly when pedestrians cross — and
-    # discards the driving intervals whose radial flow would inflate every speed.
-    exp_map = estimate_ego_expansion(df)
-    ego_frames = ego_static_flags = None
-    ego_expansion_median = float("nan")
-    if exp_map:
-        ego_frames = np.array(sorted(exp_map), dtype=float)
-        ev = np.array([exp_map[int(f)] for f in ego_frames], dtype=float)
-        win = EGO_SMOOTH_SAMPLES if EGO_SMOOTH_SAMPLES % 2 else EGO_SMOOTH_SAMPLES + 1
-        ev_s = _rolling_median(ev, win)
-        ego_expansion_median = float(np.median(np.abs(ev_s)))
-        ego_static_flags = np.abs(ev_s) <= EGO_STATIC_MAX_EXPANSION
-        ego_regime = ("static" if ego_expansion_median <= EGO_STATIC_MAX_EXPANSION
-                      else "forward_motion")
+    static_at = ego_static_gate(ego_path, df, _trajectory_fps(df, output_dir))
+    ego_regime = static_at.regime
+    if static_at.static_flags is not None:
         print(f"[speed] ego regime: {ego_regime} (median |expansion| "
-              f"{ego_expansion_median:.3f}/s); {int(ego_static_flags.sum())}/"
-              f"{ego_static_flags.size} intervals camera-static")
-    else:
-        ego_regime = "unknown"
-
-    def step_is_ego_static(frame_id):
-        """True when the camera is still over the interval containing this step.
-
-        TWO conditions, because the two camera motions corrupt speed by different routes:
-          * expansion  -> forward/backward drive (radial flow; invisible to [B3]'s median)
-          * step_px    -> pan / lateral translation (visible to [B3])
-        Anchors are looked up by nearest PRECEDING interval start; frames before the first
-        anchor (or with too few co-visible tracks) are trusted only on a globally static
-        video."""
-        if ego_step_px is not None:
-            j = int(np.searchsorted(ego_step_frames, float(frame_id), side="right")) - 1
-            if j >= 0 and ego_step_px[j] > EGO_STATIC_MAX_STEP_PX:
-                return False
-        if ego_static_flags is None:
-            return True                      # no expansion info -> translation gate only
-        i = int(np.searchsorted(ego_frames, float(frame_id), side="right")) - 1
-        if i < 0:
-            return ego_regime == "static"
-        return bool(ego_static_flags[i])
+              f"{static_at.expansion_median:.3f}/s); {int(static_at.static_flags.sum())}/"
+              f"{static_at.static_flags.size} intervals camera-static")
 
     # Region context: [C3] crossing windows.
     cross_win = {}
@@ -346,7 +416,7 @@ def run_speed_estimation(video_path, trajectory_csv=None, mapping_csv="mapping.c
         foot_y_img = _rolling_median(raw_fy, smooth_window)
 
         # Physical plausibility guard (per track): a scale that implies an absurd
-        # pedestrian stature means the calibration is wrong for this depth/video —
+        # pedestrian stature means the calibration is wrong for this depth/video,
         # refuse it and fall back to the height prior (live run caught a degenerate
         # 4 px/m calibration implying 10.6 m tall pedestrians rated 7 m/s "walking").
         use_stripe = stripe_a is not None
@@ -358,16 +428,19 @@ def run_speed_estimation(video_path, trajectory_csv=None, mapping_csv="mapping.c
 
         step_speeds, step_scales, step_dts, per_step = [], [], [], []
         n_moving_steps = 0
+        scales = np.full(len(g) - 1, np.nan)
         for i in range(len(g) - 1):
             dt = t[i + 1] - t[i]
             h_avg = 0.5 * (h_px[i] + h_px[i + 1])
             if dt <= 0 or h_avg <= 1:
-                per_step.append(None); continue
+                per_step.append(None)
+                continue
             # Discard steps taken while the camera translates: the uncompensated radial
             # flow would be counted as pedestrian motion.
-            if not step_is_ego_static(fr[i + 1]):
+            if not static_at(fr[i + 1]):
                 n_moving_steps += 1
-                per_step.append(None); continue
+                per_step.append(None)
+                continue
             if use_stripe:
                 # ground-plane scale at the IMAGE foot row (rung A); degenerate near/above
                 # the horizon -> fall back to this pedestrian's own height prior (rung B).
@@ -382,8 +455,12 @@ def run_speed_estimation(video_path, trajectory_csv=None, mapping_csv="mapping.c
             dyp = foot_y[i + 1] - foot_y[i]
             v = (math.hypot(dxp, dyp) / scale) / dt
             if v > max_step_speed_mps:
-                per_step.append(None); continue
-            step_speeds.append(v); step_scales.append(scale); step_dts.append(dt)
+                per_step.append(None)
+                continue
+            step_speeds.append(v)
+            step_scales.append(scale)
+            step_dts.append(dt)
+            scales[i] = scale
             per_step.append(v)
 
         if not step_speeds:
@@ -403,7 +480,8 @@ def run_speed_estimation(video_path, trajectory_csv=None, mapping_csv="mapping.c
             net_speed = float("nan")
 
         # region-aware crossing speed + decision delay from the [C3] window
-        crossing_speed = float("nan"); decision_delay = float("nan")
+        crossing_speed = float("nan")
+        decision_delay = float("nan")
         win = cross_win.get(track_id)
         if win is not None:
             s_fr, e_fr = win
@@ -414,7 +492,7 @@ def run_speed_estimation(video_path, trajectory_csv=None, mapping_csv="mapping.c
                 a, b = idx[0], idx[-1]
                 # Only trust the curb-to-curb chord if the camera held still across it.
                 # A few contaminated intervals are tolerable; a driving stretch is not.
-                win_flags = [step_is_ego_static(fr[k]) for k in range(a + 1, b + 1)]
+                win_flags = [static_at(fr[k]) for k in range(a + 1, b + 1)]
                 win_static = (sum(win_flags) / len(win_flags)) >= CROSSING_STATIC_MIN_FRAC if win_flags else False
                 cdx = foot_x[b] - foot_x[a]
                 cdy = foot_y[b] - foot_y[a]
@@ -428,8 +506,12 @@ def run_speed_estimation(video_path, trajectory_csv=None, mapping_csv="mapping.c
             if start_idx > 0:
                 delay = 0.0
                 j = start_idx - 1
-                while j >= 0 and per_step[j] is not None and per_step[j] < WAIT_SPEED_MPS:
-                    delay += (t[j + 1] - t[j]); j -= 1
+                # Windows end at the crossing start, so the walk itself is not included.
+                before = np.array([v is not None for v in per_step]) & (np.arange(len(per_step)) < start_idx)
+                slow = chord_speeds(t, foot_x, foot_y, scales, before)
+                while j >= 0 and slow[j] < WAIT_SPEED_MPS:
+                    delay += (t[j + 1] - t[j])
+                    j -= 1
                 decision_delay = round(delay, 2)
 
         median_h = float(np.median(h_px))
@@ -478,7 +560,7 @@ def run_speed_estimation(video_path, trajectory_csv=None, mapping_csv="mapping.c
           f"{len(out) - n_stripe} height-prior), source={traj_source}, "
           f"height={assumed_height_m:.2f} m ({height_source}), "
           f"ego={ego_regime}, camera={'moving' if camera_moving else 'static'}, "
-          f"lane_scale={'%.1f' % lane_scale if lane_scale else 'n/a'}. Saved to {output_csv}")
+          f"lane_scale={f'{lane_scale:.1f}' if lane_scale else 'n/a'}. Saved to {output_csv}")
     return output_csv
 
 

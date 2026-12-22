@@ -14,26 +14,24 @@ PedX's interpreter. The interpreter that runs it is resolved in priority order f
     2. the `OSM_LOCALIZATION_PYTHON` env var,
     3. PedX's own interpreter, if the `monocular_osm` package is importable there.
 
-It is an OPTIONAL companion, deliberately kept out of PedX's core `requirements.txt`
-because of that heavy stack (most PedX runs never localize). Install it once -- easiest
-straight into PedX's own venv, so `--mode localize` needs no separate interpreter:
-    pip install "git+https://github.com/M-Colley/Monocular-OSM-Localization.git@0.1.1"
-    # (once published to PyPI:  pip install monocular-osm-localization)
-    # ffmpeg must also be on PATH
-See requirements-localize.txt for the pinned optional-dependency declaration.
+It is an OPTIONAL companion and not in `pyproject.toml`, because of that heavy stack (most
+PedX runs never localize). Install it in its own environment and point
+`OSM_LOCALIZATION_PYTHON` at it; docs/ENVIRONMENT.md has the tested commands and Python
+versions. ffmpeg must also be on PATH.
 """
 
-import os
-import sys
 import csv
-import glob
-import json
-import subprocess
-import importlib.util
-import math
-import re
 import datetime
+import glob
+import importlib.util
+import json
+import math
+import os
+import re
+import subprocess
+import sys
 import tempfile
+
 if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from modules.paths import RESULTS_ROOT
@@ -41,10 +39,10 @@ from modules.pipeline import file_hash, read_manifest
 
 # The companion tool as a pip package: import name (find_spec / -m target) and the
 # one-line install hint surfaced when it is missing. Not on PyPI yet, so install is
-# from git pinned to the 0.1.1 tag; switch to the bare name once it is published.
+# from git pinned to a release tag; switch to the bare name once it is published.
 OSM_PACKAGE = "monocular_osm"
 OSM_INSTALL_HINT = ('pip install '
-                    '"git+https://github.com/M-Colley/Monocular-OSM-Localization.git@0.1.1"')
+                    '"git+https://github.com/M-Colley/Monocular-OSM-Localization.git@0.1.2"')
 
 # The tool caches working data (OSM graphs, metadata, OCR/geocoding results) under its
 # --data-dir and may make other CWD-relative writes. We hand it a stable, gitignored
@@ -57,6 +55,23 @@ LOCALIZATION_METADATA_FIELDS = [
     "localization_tool_version", "localization_tool_git_sha", "localization_tool_git_dirty",
     "localization_python_version",
 ]
+
+
+LOCALIZATION_FIELDS = ["video_name", "city", "lat", "lon", "confidence_level", "confidence_spread_m",
+                       "street_names", "source", "status", "result_json", "candidates",
+                       "route_latlon", "route_length_m", "trajectory_source", "error",
+                       "source_video_sha256", "analysis_run_id", "localized_at"] + LOCALIZATION_METADATA_FIELDS
+
+# Written into each attempt folder, so a result.json can later be tied to the video bytes.
+SOURCE_RECORD = "pedx_source.json"
+
+
+def _portable_path(path):
+    """Relative to the working directory, or absolute when it is on another drive."""
+    try:
+        return os.path.relpath(path)
+    except ValueError:
+        return os.path.abspath(path)
 
 
 def localization_succeeded(row):
@@ -221,10 +236,7 @@ def run_localization(video_path, city=None, osm_python=None, output_csv_path=Non
     if output_csv_path is None:
         output_csv_path = os.path.join(output_dir, "[L1]localization.csv")
 
-    fieldnames = ["video_name", "city", "lat", "lon", "confidence_level", "confidence_spread_m",
-                  "street_names", "source", "status", "result_json", "candidates",
-                  "route_latlon", "route_length_m", "trajectory_source", "error",
-                  "source_video_sha256", "analysis_run_id", "localized_at"] + LOCALIZATION_METADATA_FIELDS
+    fieldnames = LOCALIZATION_FIELDS
     source_video_sha256, analysis_run_id = "", ""
     result_metadata = {}
 
@@ -247,7 +259,7 @@ def run_localization(video_path, city=None, osm_python=None, output_csv_path=Non
                 os.remove(temp_path)
 
     def _attempt(row):
-        _write({**row, "attempted_utc": datetime.datetime.now(datetime.timezone.utc).isoformat()},
+        _write({**row, "attempted_utc": datetime.datetime.now(datetime.UTC).isoformat()},
                attempt_path, fieldnames + ["attempted_utc"])
 
     def _existing_row():
@@ -329,9 +341,9 @@ def run_localization(video_path, city=None, osm_python=None, output_csv_path=Non
 
     # Resolve city.
     if not city:
-        _record_failure("city_unknown", "Could not determine the city from mapping.csv")
         city = _infer_city_from_mapping(video_path, mapping_csv)
     if not city:
+        _record_failure("city_unknown", "Could not determine the city from mapping.csv")
         raise ValueError(
             "Could not determine the city for localization. Pass --city 'City, Country' "
             "(e.g. --city 'Ulm, Germany'); it is required for the --mode localize step."
@@ -359,6 +371,8 @@ def run_localization(video_path, city=None, osm_python=None, output_csv_path=Non
     os.makedirs(osm_history_dir, exist_ok=True)
     osm_output_dir = tempfile.mkdtemp(prefix="attempt_", dir=osm_history_dir)
     os.makedirs(OSM_CACHE_DIR, exist_ok=True)
+    with open(os.path.join(osm_output_dir, SOURCE_RECORD), "w", encoding="utf-8") as f:
+        json.dump({"source_video_sha256": source_video_sha256, "analysis_run_id": analysis_run_id}, f)
 
     # `-m monocular_osm.cli` is the installed package's entry point (identical to the
     # `osm-localize` console script) -- no source checkout or cwd-relative imports needed.
@@ -382,7 +396,8 @@ def run_localization(video_path, city=None, osm_python=None, output_csv_path=Non
     try:
         subprocess.run(cmd, cwd=OSM_CACHE_DIR, check=True, timeout=timeout,
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                       text=True, encoding="utf-8", errors="replace")
+                       text=True, encoding="utf-8", errors="replace",
+                       env=dict(os.environ, PYTHONUTF8="1"))
     except subprocess.TimeoutExpired as e:
         output = e.output.decode("utf-8", errors="replace") if isinstance(e.output, bytes) else (e.output or "")
         _record_failure("timeout", output + f"\n[timed out after {timeout}s]")
@@ -395,7 +410,7 @@ def run_localization(video_path, city=None, osm_python=None, output_csv_path=Non
         raise
 
     result_files = sorted(
-        glob.glob(os.path.join(osm_output_dir, "**", "result.json"), recursive=True),
+        glob.glob(os.path.join(glob.escape(osm_output_dir), "**", "result.json"), recursive=True),
         key=os.path.getmtime,
     )
     if not result_files:
@@ -423,7 +438,7 @@ def run_localization(video_path, city=None, osm_python=None, output_csv_path=Non
         "street_names": pos["street_names"],
         "source": "monocular_osm_localization",
         "status": "ok" if pos["lat"] is not None and pos["lon"] is not None else "no_position",
-        "result_json": os.path.relpath(result_json),
+        "result_json": _portable_path(result_json),
         "candidates": json.dumps(pos["hypotheses"], ensure_ascii=False),
         # Empty string (not "[]") when there is no route, so the Visualizer importer can
         # tell "no route estimated" from "route estimated as empty".
@@ -433,7 +448,7 @@ def run_localization(video_path, city=None, osm_python=None, output_csv_path=Non
         "error": "",
         "source_video_sha256": source_video_sha256,
         "analysis_run_id": analysis_run_id,
-        "localized_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "localized_at": datetime.datetime.now(datetime.UTC).isoformat(),
         **result_metadata,
     }
     if not localization_succeeded(row):
@@ -463,6 +478,8 @@ if __name__ == "__main__":
                    help="Interpreter that has the monocular_osm package installed "
                         "(defaults to PedX's own if importable there)")
     args, unknown = p.parse_known_args()
+    for stream in (sys.stdout, sys.stderr):  # street names are not limited to the console code page
+        stream.reconfigure(encoding="utf-8", errors="replace")
     # Any unrecognized flags are forwarded to the monocular_osm CLI.
     run_localization(video_path=args.source_video_path, city=args.city,
                      osm_python=args.osm_python, extra_args=unknown)

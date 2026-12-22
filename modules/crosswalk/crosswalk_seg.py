@@ -92,7 +92,7 @@ def _smooth_and_expand(frame_ids, sample_detected, sample_boxes, frame_interval)
         if is_detected:
             boxes = sample_boxes[i]
             if not boxes:
-                for j in range(lo, hi):
+                for j in sorted(range(lo, hi), key=lambda j: abs(j - i)):
                     if sample_boxes[j]:
                         boxes = sample_boxes[j]
                         break

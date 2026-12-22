@@ -1,6 +1,10 @@
 import os
+
 import pandas as pd
+
 from modules.paths import RESULTS_ROOT
+from modules.risky_crossing.risky_crossing import PROTECTIVE_SIGNS_1, PROTECTIVE_SIGNS_2
+
 
 def merge_env_info(video_path,
                    crossing_csv_path=None, weather_csv_path=None, road_defect_csv_path=None,
@@ -72,33 +76,29 @@ def merge_env_info(video_path,
         start_frame = int(row.get('started_frame', 0))
         end_frame = int(row.get('ended_frame', start_frame))
 
+        def modal_label(labels, col, unknown='Unknown'):
+            modes = labels[col].mode() if col in labels.columns else []
+            return modes[0] if len(modes) else unknown
+
         weather_labels = rows_in_range(df_weather, 'frame_id', start_frame, end_frame)
-        weather = weather_labels['weather_label'].mode()[0] if not weather_labels.empty and 'weather_label' in weather_labels.columns else 'Unknown'
+        weather = modal_label(weather_labels, 'weather_label')
 
         daytime_labels = rows_in_range(df_daytime, 'frame_id', start_frame, end_frame)
-        daytime = daytime_labels['daytime_label'].mode()[0] if not daytime_labels.empty and 'daytime_label' in daytime_labels.columns else 'Unknown'
+        daytime = modal_label(daytime_labels, 'daytime_label')
 
         accident_labels = rows_in_range(df_accident, 'frame_id', start_frame, end_frame)
-        if not accident_labels.empty:
-            police_car = accident_labels.get('police_car', pd.Series([-1])).mode()[0]
-            arrow_board = accident_labels.get('Arrow Board', pd.Series([-1])).mode()[0]
-            cones = accident_labels.get('cones', pd.Series([-1])).mode()[0]
-            accident = accident_labels.get('accident', pd.Series([-1])).mode()[0]
-        else:
-            police_car = arrow_board = cones = accident = -1
+        police_car, arrow_board, cones, accident = (
+            int(modal_label(accident_labels, col, -1))
+            for col in ('police_car', 'Arrow Board', 'cones', 'accident'))
 
         road_labels = rows_in_range(df_road, 'frame_id', start_frame, end_frame)
-        if not road_labels.empty:
-            long_crack = road_labels.get('Longitudinal Crack', pd.Series([-1])).mode()[0]
-            trans_crack = road_labels.get('Transverse Crack', pd.Series([-1])).mode()[0]
-            alligator = road_labels.get('Alligator Crack', pd.Series([-1])).mode()[0]
-            potholes = road_labels.get('Potholes', pd.Series([-1])).mode()[0]
-            crack = 1 if (long_crack == 1 or alligator == 1 or trans_crack == 1) else 0
-        else:
-            long_crack = trans_crack = alligator = potholes = -1
-            crack = -1
+        potholes = int(modal_label(road_labels, 'Potholes', -1))
+        crack = max(int(modal_label(road_labels, col, -1))
+                    for col in ('Longitudinal Crack', 'Transverse Crack', 'Alligator Crack'))
 
         ve_type_labels = rows_in_range(df_ve_type, 'frame_id', start_frame, end_frame)
+        if 'total' in ve_type_labels.columns:
+            ve_type_labels = ve_type_labels.dropna(subset=['total'])
         if not ve_type_labels.empty:
             avg_vehicle_total = ve_type_labels.get('total', pd.Series([0])).mean()
             total_frames = len(ve_type_labels)
@@ -108,13 +108,13 @@ def merge_env_info(video_path,
                     presence_ratio = (ve_type_labels[col] > 0).sum() / total_frames
                     vehicle_presence[col] = 1 if presence_ratio > 0.1 else 0
         else:
-            avg_vehicle_total = 0
+            avg_vehicle_total = -1
             vehicle_presence = {col: -1 for col in df_ve_type.columns if col not in ['frame_id', 'total']} if not df_ve_type.empty else {}
 
-        special_not_risky_signs = {"w57", "pg", "i1"}
         signs_in_range = rows_in_range(df_sign, 'frame_id', start_frame, end_frame)
-        special_not_risky_flag = 0
+        special_not_risky_flag = -1
         if not signs_in_range.empty:
+            special_not_risky_flag = 0
             def sign_tokens(value):
                 # sign_classes_* cells are ';'-joined class codes (traffic_sign.py). Split
                 # into exact tokens (mirroring risky_crossing.py) instead of substring-
@@ -128,13 +128,14 @@ def merge_env_info(video_path,
             for _, srow in signs_in_range.iterrows():
                 codes_1 = sign_tokens(srow.get('sign_classes_1', ''))
                 codes_2 = sign_tokens(srow.get('sign_classes_2', ''))
-                if any(code in special_not_risky_signs for code in codes_1) \
-                   or ("Pedestrian Crossing" in codes_2):
+                if PROTECTIVE_SIGNS_1.intersection(codes_1) or PROTECTIVE_SIGNS_2.intersection(codes_2):
                     special_not_risky_flag = 1
                     break
 
         roadwidth_in_range = rows_in_range(df_road_width, 'Frame Index', start_frame, end_frame)
-        avg_road_width = roadwidth_in_range.get('Road Width (m)', pd.Series([-1])).mean() if not roadwidth_in_range.empty else -1
+        avg_road_width = roadwidth_in_range.get('Road Width (m)', pd.Series(dtype=float)).mean()
+        if pd.isna(avg_road_width):
+            avg_road_width = -1
 
         crosswalk_in_range = rows_in_range(df_crosswalk, 'frame_id', start_frame, end_frame)
         if not crosswalk_in_range.empty:

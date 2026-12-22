@@ -21,14 +21,14 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from modules.crosswalk import crosswalk_seg as cs  # noqa: E402
-from modules.scene_seg import scene_seg as ss  # noqa: E402
+from modules.crosswalk import crosswalk_seg as cs
+from modules.scene_seg import scene_seg as ss
 
 W, H, FPS = 640, 360, 10
 
 # fake id2label: every class name scene_seg needs, plus "Void"
 _NAMES = ["Void"] + sorted({n for names in ss.CLASS_GROUPS.values() for n in names})
-FAKE_ID2LABEL = {i: n for i, n in enumerate(_NAMES)}
+FAKE_ID2LABEL = dict(enumerate(_NAMES))
 NAME2ID = {n: i for i, n in FAKE_ID2LABEL.items()}
 RECT = (100, 50, 200, 60)            # x, y, w, h of the crosswalk the fake model "sees"
 
@@ -252,7 +252,7 @@ def test_import_is_cheap():
     code = ("import sys; import modules.crosswalk.crosswalk_seg; "
             "print('torch' in sys.modules, 'transformers' in sys.modules, 'ultralytics' in sys.modules)")
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
-                         cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+                         cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))), check=False)
     assert out.returncode == 0, out.stderr
     assert out.stdout.split() == ["False", "False", "False"], out.stdout
 

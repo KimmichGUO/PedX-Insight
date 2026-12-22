@@ -1,9 +1,14 @@
+import csv
+import math
 import os
+
 import cv2
 import numpy as np
-import math
-import csv
+
+from modules.detection import NMS
+from modules.frames import frame_rate, frames_at
 from modules.paths import RESULTS_ROOT
+
 
 def region_of_interest(img, vertices):
     mask = np.zeros_like(img)
@@ -11,7 +16,7 @@ def region_of_interest(img, vertices):
     cv2.fillPoly(mask, vertices, match_mask_color)
     return cv2.bitwise_and(img, mask)
 
-def draw_lane_lines(img, left_line, right_line, color=[0, 255, 0], thickness=10):
+def draw_lane_lines(img, left_line, right_line, color=(0, 255, 0), thickness=10):
     line_img = np.zeros_like(img)
     poly_pts = np.array([[left_line[:2], left_line[2:], right_line[2:], right_line[:2]]], dtype=np.int32)
     cv2.fillPoly(line_img, poly_pts, color)
@@ -64,8 +69,8 @@ def estimate_distance(bbox_width, bbox_height):
     return (known_width * focal_length) / bbox_width if bbox_width > 0 else 0
 
 def run_lane_detection(video_path, weights="yolo11n.pt", analyze_interval_sec=1.0, output_csv_path=None):
-    from ultralytics import YOLO
     import torch
+    from ultralytics import YOLO
 
     model = YOLO(weights)
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -78,22 +83,31 @@ def run_lane_detection(video_path, weights="yolo11n.pt", analyze_interval_sec=1.
         os.makedirs(output_dir, exist_ok=True)
         output_csv_path = os.path.join(output_dir, "[V5]lane_detection.csv")
 
+    fieldnames = ['frame', 'left_x1', 'left_y1', 'left_x2', 'left_y2',
+                  'right_x1', 'right_y1', 'right_x2', 'right_y2',
+                  'nearest_car_distance_m']
     if not cap.isOpened():
         print("Error: Cannot open video.")
+        with open(output_csv_path, mode='w', newline='') as csvfile:
+            csv.DictWriter(csvfile, fieldnames=fieldnames).writeheader()
         return
 
-    fps = math.ceil(cap.get(cv2.CAP_PROP_FPS))
+    fps = math.ceil(frame_rate(cap))
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    interval_frames = analyze_interval_sec * fps
+    interval_frames = max(1, analyze_interval_sec * fps)
 
     results = []
     last_left_line, last_right_line, last_nearest_distance = None, None, None
-    frame_idx = 0
 
-    while frame_idx < total_frames:
-        cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
-        ret, frame = cap.read()
-        if not ret:
+    starts = []
+    start = 0
+    while start < total_frames:
+        starts.append(start)
+        start += interval_frames
+
+    # The samples are distinct positions in ascending order because the step is at least 1.
+    for frame_idx, (_, frame) in zip(starts, frames_at(cap, starts)):
+        if frame is None:
             left_line, right_line, nearest_distance = last_left_line, last_right_line, last_nearest_distance
         else:
             # Lane geometry is computed on a 1280x720 frame, but the consumer (pede_on_lane.py)
@@ -111,7 +125,7 @@ def run_lane_detection(video_path, weights="yolo11n.pt", analyze_interval_sec=1.
                               int(right_line[2] * sx), int(right_line[3] * sy)]
             nearest_distance = float('inf')
 
-            results_yolo = model(frame)
+            results_yolo = model(frame, **NMS)
             for result in results_yolo:
                 for box in result.boxes:
                     x1, y1, x2, y2 = map(int, box.xyxy[0])
@@ -125,7 +139,6 @@ def run_lane_detection(video_path, weights="yolo11n.pt", analyze_interval_sec=1.
 
             last_left_line, last_right_line, last_nearest_distance = left_line, right_line, nearest_distance
 
-        # for f in range(frame_idx, min(frame_idx + interval_frames, total_frames)):
         for f in range(int(frame_idx), min(int(frame_idx + interval_frames), int(total_frames))):
             # CONTRACT: each lane side is written independently. If a side was not
             # detected (left_line/right_line is None), ALL FOUR of its coordinates
@@ -145,15 +158,11 @@ def run_lane_detection(video_path, weights="yolo11n.pt", analyze_interval_sec=1.
                 'right_y1': right_line[1] if right_line else 0,
                 'right_x2': right_line[2] if right_line else 0,
                 'right_y2': right_line[3] if right_line else 0,
-                'nearest_car_distance_m': f"{nearest_distance:.2f}" if nearest_distance != float('inf') else ''
+                'nearest_car_distance_m': f"{nearest_distance:.2f}" if nearest_distance not in (None, float('inf')) else ''
             })
-        frame_idx += interval_frames
 
     cap.release()
 
-    fieldnames = ['frame', 'left_x1', 'left_y1', 'left_x2', 'left_y2',
-                  'right_x1', 'right_y1', 'right_x2', 'right_y2',
-                  'nearest_car_distance_m']
     with open(output_csv_path, mode='w', newline='') as csvfile:
         writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
         writer.writeheader()

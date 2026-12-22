@@ -1,7 +1,10 @@
 import os
+
 import cv2
 import pandas as pd
+
 from modules.paths import RESULTS_ROOT
+
 
 def get_video_mid_x(video_path):
     cap = cv2.VideoCapture(video_path)

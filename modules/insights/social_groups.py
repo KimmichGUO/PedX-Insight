@@ -50,14 +50,13 @@ The core (`detect_group_edges`, `connected_components`,
 rows-out so tests need no video.
 """
 
-import math
 import os
 
 import numpy as np
 import pandas as pd
 
-from modules.speed.speed_estimation import _rolling_median, _resolve_assumed_height_m
 from modules.paths import RESULTS_ROOT
+from modules.speed.speed_estimation import _resolve_assumed_height_m, _rolling_median
 
 GROUPS_COLUMNS = [
     "group_id", "track_id", "n_members", "mean_gap_m", "gap_std_m",
@@ -193,17 +192,15 @@ def detect_group_edges(tracks_df, cam_at=None, scale_fn=None,
         per_track[tid] = g
 
     tids = sorted(per_track.keys())
+    starts = np.array([per_track[t]["timestamp"].iloc[0] for t in tids], dtype=float)
+    ends = np.array([per_track[t]["timestamp"].iloc[-1] for t in tids], dtype=float)
     edges = []
     for ii in range(len(tids)):
         ga = per_track[tids[ii]]
-        a_lo, a_hi = ga["timestamp"].iloc[0], ga["timestamp"].iloc[-1]
-        for jj in range(ii + 1, len(tids)):
+        # time-overlap prefilter before the frame merge
+        overlap_s = np.minimum(ends[ii], ends[ii + 1:]) - np.maximum(starts[ii], starts[ii + 1:])
+        for jj in ii + 1 + np.flatnonzero(~(overlap_s < min_overlap_s)):
             gb = per_track[tids[jj]]
-            # cheap time-overlap prefilter before the frame merge
-            lo = max(a_lo, gb["timestamp"].iloc[0])
-            hi = min(a_hi, gb["timestamp"].iloc[-1])
-            if hi - lo < min_overlap_s:
-                continue
             e = _pair_edge(ga, gb, cam_at, scale_fn, gap_max_m, gap_std_max_m,
                            cos_min, sustain_s, min_overlap_s, max_hole_s,
                            smooth_window)
@@ -272,7 +269,7 @@ def build_crossing_rows(components, crossing_df, fps):
     if not fps or fps <= 0:
         fps = DEFAULT_FPS
     for gid, members in enumerate(components, start=1):
-        crossers = sorted(((info[t][0], t) for t in members if t in info))
+        crossers = sorted((info[t][0], t) for t in members if t in info)
         if not crossers:
             continue
         leader_start, leader_tid = crossers[0]

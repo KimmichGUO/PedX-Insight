@@ -23,15 +23,17 @@ import os
 import sys
 import tempfile
 
+import cv2
 import numpy as np
+import pytest
 
 # Make the repo root importable no matter where the test is launched from.
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO_ROOT)
 
 # Test 1: the module must import cleanly (main.py's 'ag' branch depends on it).
-from modules.age_gender import age_gender_detect as ag  # noqa: E402
-from modules.age_gender.age_gender_detect import (  # noqa: E402
+from modules.age_gender import age_gender_detect as ag
+from modules.age_gender.age_gender_detect import (
     _align_face_96,
     run_age_gender,
 )
@@ -40,6 +42,14 @@ from modules.age_gender.age_gender_detect import (  # noqa: E402
 def _read_csv(path):
     with open(path, newline="", encoding="utf-8") as f:
         return list(csv.reader(f))
+
+
+def _require_weights():
+    """Skip when the model files are missing and cannot be downloaded."""
+    try:
+        ag.ensure_weights()
+    except OSError as exc:
+        pytest.skip(f"model weights unavailable: {exc}")
 
 
 def test_legacy_signature():
@@ -70,7 +80,9 @@ def test_missing_pedestrian_img_header_only():
     print("PASS test_missing_pedestrian_img_header_only")
 
 
+@pytest.mark.needs_weights
 def test_empty_and_non_png_folders():
+    _require_weights()
     with tempfile.TemporaryDirectory() as tmp:
         img_root = os.path.join(tmp, "pedestrian_img")
         os.makedirs(os.path.join(img_root, "id_7"))          # empty track
@@ -88,7 +100,9 @@ def test_empty_and_non_png_folders():
     print("PASS test_empty_and_non_png_folders")
 
 
+@pytest.mark.needs_weights
 def test_unreadable_png_is_skipped():
+    _require_weights()
     with tempfile.TemporaryDirectory() as tmp:
         img_root = os.path.join(tmp, "pedestrian_img")
         os.makedirs(os.path.join(img_root, "id_3"))
@@ -99,6 +113,18 @@ def test_unreadable_png_is_skipped():
         assert res["id_3"] == {"age": None, "gender": None}, res
         assert _read_csv(out_csv) == [["id", "age", "gender"]]
     print("PASS test_unreadable_png_is_skipped")
+
+
+def test_crop_in_non_ascii_folder_is_read(monkeypatch, tmp_path):
+    folder = tmp_path / "S\u00e3o Paulo_abc"
+    folder.mkdir()
+    ok, png = cv2.imencode(".png", np.full((64, 32, 3), 90, np.uint8))
+    assert ok
+    (folder / "frame_1.png").write_bytes(png.tobytes())
+    seen = []
+    monkeypatch.setattr(ag, "detect_best_face", lambda detector, crop: seen.append(crop.shape))
+    ag.predict_age_gender(str(folder / "frame_1.png"), None, None)
+    assert seen == [(64, 32, 3)]
 
 
 def test_align_face_geometry():
@@ -117,6 +143,7 @@ def test_align_face_geometry():
     print("PASS test_align_face_geometry")
 
 
+@pytest.mark.needs_weights
 def test_real_archived_crops():
     candidates = ["Paris1_UElofxU8Nvo", "Tokyo1_pnVAm2YhJLg",
                   "Berlin1_ORPGr4m2-Sw"]
@@ -128,8 +155,9 @@ def test_real_archived_crops():
             video, img_root = name, root
             break
     if video is None:
-        print("SKIP test_real_archived_crops (no archived crops on disk)")
-        return
+        pytest.skip("no archived crops on disk")
+
+    _require_weights()
 
     with tempfile.TemporaryDirectory() as tmp:
         out_csv = os.path.join(tmp, "[P6]age_gender.csv")

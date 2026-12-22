@@ -10,19 +10,16 @@ Install downloads separately from CV. The official [yt-dlp EJS setup guide](http
 requires its matching solver scripts: pip's `default` dependency group includes them.
 Node 22 or newer must be on PATH; the worker enables it with `--js-runtimes node`.
 FFmpeg and FFprobe must also be available. This download profile is separate from the
-scientific CPU lock and contains no Torch/OpenCV dependencies.
+locked analysis environment and contains no Torch or OpenCV.
 
 ```powershell
 $DownloadEnv = Join-Path $env:LOCALAPPDATA 'PedX\environments\download-2026-10-28'
 py -3.12 -m venv $DownloadEnv
-& "$DownloadEnv\Scripts\python.exe" -m pip install -r requirements-download.txt
+& "$DownloadEnv\Scripts\python.exe" -m pip install "yt-dlp[default]>=2026.12.12"
 & "$DownloadEnv\Scripts\python.exe" -m pip check
 ```
 
-The isolated Windows environment tested on October 28, 2026 uses yt-dlp 2026.10.21,
-yt-dlp-ejs 0.8.0, and Node 24.18.0. The requirements file pins the direct download
-profile, rather than claiming an artifact-hashed transitive lock. Keep its installed
-freeze and resolver report with private run diagnostics.
+Keep the installed freeze of this environment with the private run diagnostics.
 
 Use explicit interpreters, and acquire a bounded pilot before inference:
 

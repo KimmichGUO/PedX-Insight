@@ -1,25 +1,29 @@
 """Report dependency drift without importing detectors, downloading weights, or changing packages."""
 import argparse
-from importlib import import_module, metadata
 import json
-from pathlib import Path
 import sys
+import tomllib
+from importlib import import_module, metadata
+from pathlib import Path
 
 from packaging.requirements import Requirement
 from packaging.version import InvalidVersion, Version
 
 CV2_PROVIDERS = ("opencv-python", "opencv-contrib-python", "opencv-python-headless", "opencv-contrib-python-headless")
 IMPORTS = ("numpy", "cv2", "pandas", "scipy", "sklearn", "statsmodels.api", "torch",
-           "torchvision", "supervision", "transformers", "onnxruntime")
+           "torchvision", "ultralytics", "transformers")
 
 
-def inspect_environment(requirements_path=None, check_imports=False):
-    requirements_path = Path(requirements_path) if requirements_path else Path(__file__).resolve().parents[1] / "requirements.txt"
+def declared_requirements(project_path=None):
+    """Direct runtime requirements of pyproject.toml. The Torch extras differ only by index."""
+    project_path = Path(project_path) if project_path else Path(__file__).resolve().parents[1] / "pyproject.toml"
+    project = tomllib.loads(project_path.read_text(encoding="utf-8"))["project"]
+    return project["dependencies"] + project.get("optional-dependencies", {}).get("cpu", [])
+
+
+def inspect_environment(project_path=None, check_imports=False):
     errors, versions = [], {}
-    for raw in requirements_path.read_text(encoding="utf-8").splitlines():
-        line = raw.split("#", 1)[0].strip()
-        if not line or line.startswith("-"):
-            continue
+    for line in declared_requirements(project_path):
         requirement = Requirement(line)
         if requirement.marker and not requirement.marker.evaluate():
             continue
@@ -53,7 +57,8 @@ def inspect_environment(requirements_path=None, check_imports=False):
                 module = import_module(name)
                 imported.append(name)
                 if name == "cv2":
-                    for feature in ("FaceDetectorYN", "calcOpticalFlowPyrLK", "dnn", "VideoWriter"):
+                    for feature in ("FaceDetectorYN", "calcOpticalFlowPyrLK", "destroyAllWindows",
+                                    "dnn", "VideoWriter"):
                         if not hasattr(module, feature):
                             errors.append(f"cv2 missing core feature {feature}")
             except Exception as e:

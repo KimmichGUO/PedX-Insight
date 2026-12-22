@@ -1,8 +1,17 @@
-import os
 import math
-import pandas as pd
+import os
+
 import cv2
+import pandas as pd
+
 from modules.paths import RESULTS_ROOT
+
+# Smallest (axis, direction) group used for headway means. At 30 events the standard
+# error of a proportion such as platoon_frac is at most 0.09.
+MIN_EVENTS_PER_GROUP = 30
+# Usable speed steps inside the crossing window needed to count a crosser for the
+# hesitation rates: 0.4 s (the minimum state dwell) at the 15 Hz dense rate.
+MIN_USABLE_STEPS = 6
 
 def _insight_rollup(output_dir):
     """Roll the per-video novel-insight CSVs up into scalar metrics for [A1].
@@ -11,7 +20,7 @@ def _insight_rollup(output_dir):
     had NO aggregation path — they never reached summary_data or the Globe. Each block is
     independently guarded so a missing/short/legacy file just leaves its metrics absent.
     """
-    def _read(name):
+    def _read(name, keep_empty=False):
         p = os.path.join(output_dir, name)
         if not (os.path.exists(p) and os.path.getsize(p) > 0):
             return None
@@ -19,13 +28,15 @@ def _insight_rollup(output_dir):
             df = pd.read_csv(p)
         except Exception:
             return None
-        return df if not df.empty else None
+        return df if keep_empty or not df.empty else None
+
+    def _true(series):
+        return series.astype(str).str.strip().str.lower().isin(["true", "1", "1.0"])
 
     def _reliable(df):
         if "reliable" not in df.columns:
             return df.iloc[0:0]
-        flags = df["reliable"].astype(str).str.strip().str.lower()
-        return df[flags.isin(["true", "1", "1.0"])]
+        return df[_true(df["reliable"])]
 
     out = {}
 
@@ -49,16 +60,20 @@ def _insight_rollup(output_dir):
             out["vehicle_p85_speed_mps"] = round(float(v.quantile(0.85)), 3)
 
     hw = _read("[V11]headway_stats.csv")
-    if hw is not None and "mean_headway_s" in hw.columns:
-        v = pd.to_numeric(hw["mean_headway_s"], errors="coerce").dropna()
-        if not v.empty:
-            out["mean_headway_s"] = round(float(v.median()), 3)
-        if "platoon_frac" in hw.columns:
-            pf = pd.to_numeric(hw["platoon_frac"], errors="coerce").dropna()
-            if not pf.empty:
-                out["platoon_frac"] = round(float(pf.mean()), 3)
-        if "flow_veh_per_min" in hw.columns:
-            fl = pd.to_numeric(hw["flow_veh_per_min"], errors="coerce").dropna()
+    if hw is not None and {"lane_half", "n_events"}.issubset(hw.columns):
+        # "left"/"right" rows are subsets of "all".
+        groups = hw[hw["lane_half"] == "all"]
+        n_events = pd.to_numeric(groups["n_events"], errors="coerce")
+        for col in ("mean_headway_s", "platoon_frac"):
+            if col not in groups.columns:
+                continue
+            v = pd.to_numeric(groups[col], errors="coerce")
+            use = v.notna() & (n_events >= MIN_EVENTS_PER_GROUP)
+            if use.any():
+                out[col] = round(float((v[use] * n_events[use]).sum() / n_events[use].sum()), 3)
+        # Files without "axis" define flow as 60 / mean headway, which is not a count rate.
+        if "axis" in groups.columns and "flow_veh_per_min" in groups.columns:
+            fl = pd.to_numeric(groups["flow_veh_per_min"], errors="coerce").dropna()
             if not fl.empty:
                 out["vehicle_flow_per_min"] = round(float(fl.sum()), 2)
 
@@ -75,17 +90,20 @@ def _insight_rollup(output_dir):
 
     me = _read("[P11]micro_events.csv")
     if me is not None and "n_midcross_stops" in me.columns:
-        n = max(len(me), 1)
-        out["hesitation_rate"] = round(float(
-            pd.to_numeric(me["n_midcross_stops"], errors="coerce").fillna(0).gt(0).sum()) / n, 3)
-        if "n_aborted_starts" in me.columns:
-            out["aborted_start_rate"] = round(float(
-                pd.to_numeric(me["n_aborted_starts"], errors="coerce").fillna(0).gt(0).sum()) / n, 3)
+        if {"crossed", "n_usable_steps"}.issubset(me.columns):
+            steps = pd.to_numeric(me["n_usable_steps"], errors="coerce")
+            crossers = me[_true(me["crossed"]) & (steps >= MIN_USABLE_STEPS)]
+            out["hesitation_n"] = len(crossers)
+            for col, name in (("n_midcross_stops", "hesitation_rate"),
+                              ("n_aborted_starts", "aborted_start_rate")):
+                if len(crossers) and col in crossers.columns:
+                    events = pd.to_numeric(crossers[col], errors="coerce").gt(0)
+                    out[name] = round(float(events.mean()), 3)
         if "n_evasive_events" in me.columns:
             out["evasive_event_count"] = int(
                 pd.to_numeric(me["n_evasive_events"], errors="coerce").fillna(0).sum())
 
-    gr = _read("[I2]pedestrian_groups.csv")
+    gr = _read("[I2]pedestrian_groups.csv", keep_empty=True)
     if gr is not None and "group_id" in gr.columns:
         out["n_social_groups"] = int(gr["group_id"].nunique())
         out["grouped_pedestrians"] = int(gr["track_id"].nunique()) if "track_id" in gr.columns else None
@@ -93,11 +111,15 @@ def _insight_rollup(output_dir):
     po = _read("[P12]pose_behavior.csv")
     if po is not None:
         use = _reliable(po)
-        if not use.empty and {"looked_left", "looked_right"}.issubset(use.columns):
-            ll = use["looked_left"].astype(str).str.lower().isin(["true", "1"])
-            lr = use["looked_right"].astype(str).str.lower().isin(["true", "1"])
-            out["look_before_cross_frac"] = round(float((ll | lr).mean()), 3)
-            out["looked_both_ways_frac"] = round(float((ll & lr).mean()), 3)
+        # Files without n_pre_frames wrote False when nobody was observed before the start.
+        if not use.empty and {"looked_left", "looked_right", "n_pre_frames"}.issubset(use.columns):
+            seen = use[use["looked_left"].notna() & use["looked_right"].notna()]
+            out["look_before_cross_n"] = len(seen)
+            if len(seen):
+                ll = _true(seen["looked_left"])
+                lr = _true(seen["looked_right"])
+                out["look_before_cross_frac"] = round(float((ll | lr).mean()), 3)
+                out["looked_both_ways_frac"] = round(float((ll & lr).mean()), 3)
         if "cadence_hz" in use.columns:
             c = pd.to_numeric(use["cadence_hz"], errors="coerce").dropna()
             # Archived [P12] files predate the spectral-leakage fix and cannot be
@@ -205,14 +227,18 @@ def generate_video_env_stats(video_path,
             except Exception as e:
                 print(f"[warn] could not read {at_path}: {e}")
 
-    def safe_read_csv(path):
-        if os.path.exists(path):
-            df = pd.read_csv(path)
-            return df if not df.empty else None
+    # A missing file is None. A header-only file is an empty frame: counts from it are 0.
+    def read_csv_if_present(path):
+        if os.path.exists(path) and os.path.getsize(path) > 0:
+            return pd.read_csv(path)
         return None
 
-    tracked_df = safe_read_csv(tracked_pedestrian_csv)
-    vehicle_df = safe_read_csv(vehicle_count_csv)
+    def safe_read_csv(path):
+        df = read_csv_if_present(path)
+        return df if df is not None and not df.empty else None
+
+    tracked_df = read_csv_if_present(tracked_pedestrian_csv)
+    vehicle_df = read_csv_if_present(vehicle_count_csv)
     weather_df = safe_read_csv(weather_csv_path)
     sidewalk_df = safe_read_csv(sidewalk_csv)
     crosswalk_df = safe_read_csv(crosswalk_csv)
@@ -220,7 +246,7 @@ def generate_video_env_stats(video_path,
     road_width_df = safe_read_csv(road_width_csv)
     road_condition_df = safe_read_csv(road_condition_csv)
     accident_df = safe_read_csv(accident_csv_path)
-    runred_df = safe_read_csv(run_red_csv)
+    runred_df = read_csv_if_present(run_red_csv)
     risky_df = safe_read_csv(risky_csv_path)
     traffic_sign_df = safe_read_csv(traffic_sign_path)
     phone_df = safe_read_csv(phone_csv_path)
@@ -301,11 +327,18 @@ def generate_video_env_stats(video_path,
             if not uns.empty:
                 unsignalled_crossing_ratio = round(float(uns.mean()), 4)
 
+    # Like risky_crossing_ratio: computed over the determined crossings only.
     runred_ratio = None
+    runred_coverage = None
     if runred_df is not None and 'track_id' in runred_df.columns and 'ran_red_light' in runred_df.columns:
-        total_crossers_runred = runred_df['track_id'].nunique()
-        runred_ids = runred_df.loc[runred_df['ran_red_light'] == True, 'track_id'].unique()
-        runred_ratio = len(runred_ids) / total_crossers_runred if total_crossers_runred > 0 else None
+        per_track = runred_df.drop_duplicates(subset='track_id')
+        determined = per_track[per_track['ran_red_light'].notna()]
+        # Files without light_coverage wrote False for undeterminable crossings.
+        if len(per_track) > 0 and 'light_coverage' in per_track.columns:
+            runred_coverage = round(len(determined) / len(per_track), 4)
+        if len(determined) > 0:
+            ran = determined['ran_red_light'].astype(str).str.lower().isin(['true', '1', '1.0'])
+            runred_ratio = float(ran.mean())
 
     if vehicle_df is not None:
         # Exclude the producer's 'Total' summary row (written with a capital 'T' by
@@ -313,7 +346,8 @@ def generate_video_env_stats(video_path,
         # both double-count total_vehicles and let 'Total' lead top3_vehicles.
         non_total_df = vehicle_df[vehicle_df['Vehicle_Type'].str.lower() != 'total']
         total_vehicles = int(non_total_df['Count'].sum())
-        top3_vehicles = non_total_df.sort_values(by='Count', ascending=False).head(3)['Vehicle_Type'].tolist()
+        seen_df = non_total_df[non_total_df['Count'] > 0]
+        top3_vehicles = seen_df.sort_values(by='Count', ascending=False).head(3)['Vehicle_Type'].tolist()
     else:
         total_vehicles = None
         top3_vehicles = None
@@ -347,10 +381,13 @@ def generate_video_env_stats(video_path,
     crack_prob = None
     pothole_prob = None
     if road_condition_df is not None:
-        if all(col in road_condition_df.columns for col in ['Longitudinal Crack', 'Transverse Crack', 'Alligator Crack']):
-            crack_prob = (road_condition_df[['Longitudinal Crack', 'Transverse Crack', 'Alligator Crack']].sum(axis=1) > 0).sum() / len(road_condition_df)
-        if 'Potholes' in road_condition_df.columns:
-            pothole_prob = road_condition_df['Potholes'].sum() / len(road_condition_df)
+        # A blank row was not analysed and does not count as "no damage".
+        crack_cols = ['Longitudinal Crack', 'Transverse Crack', 'Alligator Crack']
+        if set(crack_cols).issubset(road_condition_df.columns):
+            cracks = road_condition_df[crack_cols].dropna(how='all')
+            crack_prob = (cracks.sum(axis=1) > 0).mean() if len(cracks) else None
+        if road_condition_df.get('Potholes', pd.Series(dtype=float)).notna().any():
+            pothole_prob = road_condition_df['Potholes'].mean()
 
     accident_probs = {}
     for cls in ['police_car', 'Arrow Board', 'cones', 'accident']:
@@ -407,6 +444,7 @@ def generate_video_env_stats(video_path,
         ["risky_crossing_coverage", risky_crossing_coverage],
         ["unsignalled_crossing_ratio", unsignalled_crossing_ratio],
         ["run_red_light_ratio", runred_ratio],
+        ["run_red_light_coverage", runred_coverage],
         ["crosswalk_usage_ratio", crosswalk_ratio],
         ["traffic_signs_ratio", signs_rate],
         ["total_vehicles", total_vehicles],

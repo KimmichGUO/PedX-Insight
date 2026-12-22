@@ -1,10 +1,15 @@
+import math
+import os
+
 import cv2
 import pandas as pd
-import os
-from ultralytics import YOLO
-import math
 import torch
+from ultralytics import YOLO
+
+from modules.detection import NMS
+from modules.frames import frame_rate, frames_at
 from modules.paths import RESULTS_ROOT
+
 
 def run_phone_detection(
     video_path,
@@ -48,9 +53,7 @@ def run_phone_detection(
         print(f"Video not readable: {video_path}. Header-only (unknown) results saved to {phone_csv_path}")
         return
 
-    fps = cap.get(cv2.CAP_PROP_FPS)
-    if fps <= 0:
-        fps = 30.0
+    fps = frame_rate(cap)
     analyze_every_n_frames = max(1, math.ceil(fps * analyze_interval_sec))
     print(f"Video FPS: {fps:.2f}, analyzing every {analyze_every_n_frames} frames (~{analyze_interval_sec}s)")
 
@@ -92,7 +95,7 @@ def run_phone_detection(
         if scale > 1.0:
             crop = cv2.resize(crop, (int(cw * scale), int(ch * scale)),
                               interpolation=cv2.INTER_CUBIC)
-        res = model.predict(crop, conf=phone_conf, show=False, verbose=False)[0]
+        res = model.predict(crop, conf=phone_conf, show=False, verbose=False, **NMS)[0]
         pboxes = res.boxes.xyxy.cpu().numpy()
         pcls = res.boxes.cls.cpu().numpy().astype(int)
         for pb, cid in zip(pboxes, pcls):
@@ -114,15 +117,12 @@ def run_phone_detection(
                 return True
         return False
 
-    for frame_id, group in grouped:
-        # Decode the exact sampled frame these boxes came from (CSV holds ~1 row/interval).
-        cap.set(cv2.CAP_PROP_POS_FRAMES, frame_id - 1)
-        ret, frame = cap.read()
-        if not ret:
-            # Undecodable frame: phone usage is UNKNOWN here, not False. Skip the
-            # rows (matching belongings.py) so [P5] carries no confident negatives
-            # for frames that were never actually inspected.
+    for position, frame in frames_at(cap, [frame_id - 1 for frame_id in grouped.groups]):
+        if frame is None:
+            # Phone usage is unknown here, not False, so these rows are left out.
             continue
+        frame_id = position + 1
+        group = grouped.get_group(frame_id)
 
         for _, row in group.iterrows():
             track_id = row["track_id"]

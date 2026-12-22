@@ -6,8 +6,9 @@ analysed last night were indistinguishable, even though the risky-crossing const
 tracker and several detectors changed in between (`pipeline_version` only separates the
 1 Hz era from the dense one).
 
-`record_mode_run` is called by main.py after every successful single-mode run and appends
-one row to `<RESULTS_ROOT>/<video>/[A0]provenance.csv`:
+`record_mode_run` appends one row to `<RESULTS_ROOT>/<video>/[A0]provenance.csv` after every
+successful mode. The pipeline calls it for its stages, and main.py calls it for a mode that
+was started on its own:
 
     mode, started_utc, finished_utc, git_sha, git_dirty, weights_digest, packages
 
@@ -37,7 +38,7 @@ _SKIP_DIRS = {".git", "analysis_results", "videos", "external", "summary_data",
               "osm_localization_cache", "__pycache__", ".venv", "venv"}
 _HASH_CACHE = REPO / ".weights_sha256_cache.json"
 _PACKAGES = ("numpy", "pandas", "opencv-python", "torch", "ultralytics", "transformers",
-             "supervision", "scipy")
+             "scipy")
 
 PROVENANCE_COLUMNS = ["mode", "started_utc", "finished_utc", "git_sha", "git_dirty",
                       "weights_digest", "packages", "parameters", "source_sha256",
@@ -45,7 +46,7 @@ PROVENANCE_COLUMNS = ["mode", "started_utc", "finished_utc", "git_sha", "git_dir
 
 
 def utc_now():
-    return _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return _dt.datetime.now(_dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def git_state():
@@ -58,13 +59,12 @@ def git_state():
     if len(immutable) == 40 and all(char in "0123456789abcdef" for char in immutable.lower()):
         return immutable.lower(), False
     try:
-        sha = subprocess.run(["git", "-C", str(REPO), "rev-parse", "HEAD"],
-                             capture_output=True, text=True, timeout=15).stdout.strip()
-        status = subprocess.run(
-            ["git", "-C", str(REPO), "status", "--porcelain", "--untracked-files=no"],
-            capture_output=True, text=True, timeout=30).stdout.strip()
-        return (sha or None), bool(status)
-    except Exception:
+        def git(*arguments, timeout):
+            return subprocess.run(["git", "-C", str(REPO), *arguments], capture_output=True,
+                                  text=True, timeout=timeout, check=True).stdout.strip()
+        sha = git("rev-parse", "HEAD", timeout=15)
+        return sha, bool(git("status", "--porcelain", "--untracked-files=no", timeout=30))
+    except (OSError, subprocess.SubprocessError):
         return None, None
 
 
@@ -82,6 +82,23 @@ def _sha256(path, chunk=1 << 20):
         for block in iter(lambda: f.read(chunk), b""):
             h.update(block)
     return h.hexdigest()
+
+
+def _cached_sha256(source):
+    """sha256 of an external model file, using the same cache as `weights_manifest`."""
+    from modules.pipeline import atomic_json
+    try:
+        cache = json.loads(_HASH_CACHE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        cache = {}
+    stat = source.stat()
+    stamp = f"{stat.st_size}:{stat.st_mtime_ns}"
+    hit = cache.get(str(source), {})
+    if hit.get("key") == stamp:
+        return hit["sha256"]
+    digest = _sha256(source)
+    atomic_json(_HASH_CACHE, {**cache, str(source): {"key": stamp, "sha256": digest}})
+    return digest
 
 
 def weights_manifest():
@@ -104,9 +121,10 @@ def weights_manifest():
             dirty_cache = True
         manifest[rel] = digest
     if dirty_cache:
+        from modules.pipeline import atomic_json
         try:
-            _HASH_CACHE.write_text(json.dumps(cache, indent=1, sort_keys=True), encoding="utf-8")
-        except Exception:
+            atomic_json(_HASH_CACHE, cache)
+        except OSError:
             pass
     return manifest
 
@@ -129,39 +147,33 @@ def package_versions():
 
 def record_model_reference(output_dir, role, model_id, *, revision=None, files=(), parameters=None):
     """Record the resolved assets actually selected, including external hub snapshots."""
-    from modules.pipeline import atomic_json
+    from modules.pipeline import atomic_json, file_lock
     path = Path(output_dir) / "[A0]model_assets.json"
-    try:
-        assets = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-        cache = json.loads(_HASH_CACHE.read_text(encoding="utf-8")) if _HASH_CACHE.exists() else {}
-    except (OSError, ValueError):
-        assets, cache = {}, {}
     hashes = {}
     for value in files:
         source = Path(value).resolve()
-        if not source.is_file():
-            continue
-        key = str(source)
-        stat = source.stat()
-        stamp = f"{stat.st_size}:{stat.st_mtime_ns}"
-        hit = cache.get(key, {})
-        digest = hit.get("sha256") if hit.get("key") == stamp else _sha256(source)
-        hashes[key] = digest
-        cache[key] = {"key": stamp, "sha256": digest}
-    assets[role] = {"model_id": str(model_id), "revision": revision,
-                    "files": hashes, "parameters": parameters or {}, "recorded_at": utc_now()}
-    atomic_json(path, assets)
-    atomic_json(_HASH_CACHE, cache)
+        if source.is_file():
+            hashes[str(source)] = _cached_sha256(source)
+    # Stages run concurrently and share this file.
+    with file_lock(path.with_suffix(".lock")):
+        try:
+            assets = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        except (OSError, ValueError):
+            assets = {}
+        assets[role] = {"model_id": str(model_id), "revision": revision, "files": hashes,
+                        "parameters": parameters or {}, "recorded_at": utc_now()}
+        atomic_json(path, assets)
 
 
-def record_mode_run(video_path, mode, started_utc, parameters=None):
+def record_mode_run(video_path, mode, started_utc, parameters=None, *, output_dir=None,
+                    git=None, source_sha256=None, run_id=None):
     """Append a provenance row for a mode that just completed successfully."""
     try:
         video_name = os.path.splitext(os.path.basename(video_path))[0]
-        out_dir = os.path.join(RESULTS_ROOT, video_name)
+        out_dir = str(output_dir or os.path.join(RESULTS_ROOT, video_name))
         if not os.path.isdir(out_dir):
             return  # the mode wrote nothing for this video; nothing to attribute
-        sha, dirty = git_state()
+        sha, dirty = git or git_state()
         manifest = weights_manifest()
         digest = manifest_digest(manifest)
 
@@ -204,8 +216,8 @@ def record_mode_run(video_path, mode, started_utc, parameters=None):
                 "weights_digest": digest,
                 "packages": json.dumps(package_versions(), sort_keys=True),
                 "parameters": json.dumps(parameters or {}, sort_keys=True),
-                "source_sha256": os.environ.get("PEDX_SOURCE_SHA256") or (_sha256(source) if source.is_file() else None),
-                "run_id": os.environ.get("PEDX_PIPELINE_RUN_ID"),
+                "source_sha256": source_sha256 or (_sha256(source) if source.is_file() else None),
+                "run_id": run_id,
                 "model_assets_digest": _sha256(assets_path) if assets_path.exists() else None,
             })
     except Exception as e:  # provenance must never fail an analysis
@@ -217,8 +229,9 @@ def summarize(folder_path):
 
     Returns (code_version, code_version_mixed): the git sha of the most recent mode run
     (suffixed '+dirty' when it ran on modified tracked files) and whether the folder's
-    outputs come from more than one revision. (None, None) when no [A0] exists -- every
-    folder analysed before provenance was introduced.
+    outputs come from more than one revision. Only the latest run of each mode counts,
+    because it replaced the earlier outputs. (None, None) when no [A0] exists: every folder
+    analysed before provenance was introduced.
     """
     path = Path(folder_path) / "[A0]provenance.csv"
     if not path.exists():
@@ -235,5 +248,6 @@ def summarize(folder_path):
     sha = str(last["git_sha"]) if pd.notna(last["git_sha"]) else None
     if sha and str(last.get("git_dirty")).strip().lower() == "true":
         sha += "+dirty"
-    mixed = df["git_sha"].dropna().nunique() > 1
+    latest = df.drop_duplicates("mode", keep="last")
+    mixed = latest["git_sha"].dropna().nunique() > 1
     return sha, bool(mixed)

@@ -29,7 +29,7 @@ import pandas as pd
 from validation.jaad import gt as G
 from validation.jaad import report as R
 from validation.jaad import score as S
-
+from validation.jaad.boot import boot_ratio
 
 # ------------------------------------------------------------------ frame alignment
 
@@ -114,11 +114,11 @@ def test_cluster_bootstrap_resamples_clips_and_is_reproducible():
     # 8 clips; within a clip every row is identical, so the effective sample size is 8.
     clusters = np.repeat([f"c{i}" for i in range(8)], 50)
     y = np.repeat([1, 0, 1, 0, 1, 0, 1, 0], 50).astype(float)
-    p, lo, hi = S.cluster_bootstrap(clusters, lambda i: y[i].mean())
+    p, lo, hi = boot_ratio(clusters, y)
     assert p == 0.5 and lo < 0.5 < hi
     assert hi - lo > 0.3                                  # i.i.d. over 400 rows would give ~0.1
-    assert S.cluster_bootstrap(clusters, lambda i: y[i].mean()) == (p, lo, hi)   # seeded
-    assert np.isnan(S.cluster_bootstrap([], lambda i: 0.0)[0])
+    assert boot_ratio(clusters, y) == (p, lo, hi)          # seeded
+    assert np.isnan(boot_ratio([], [])[0])
 
 
 def test_metric_wiring_matches_definitions():
@@ -268,7 +268,7 @@ def test_traffic_light_visible_subset():
 
 def _row(task, metric, value, lo, hi, n=500, clips=30, base=0.3):
     return {"task": task, "metric": metric, "value": value, "ci_low": lo, "ci_high": hi,
-            "n": n, "n_clips": clips, "base_rate": base, "note": ""}
+            "n": n, "n_clips": clips, "base_rate": base, "note": "", "n_pos": n * base}
 
 
 def test_judge_is_three_way():
@@ -290,10 +290,10 @@ def test_verdicts_distinguish_fail_from_cannot_tell():
     # kappa CI wholly under the bar -> not usable; CI straddling -> inconclusive.
     bad = _metrics([_row("a_weather", "accuracy", 0.30, 0.15, 0.45, base=0.6),
                     _row("a_weather", "kappa", -0.1, -0.3, 0.1, base=0.0)])
-    assert [x for x in R.verdicts(bad) if x["module"] == "[E1] weather"][0]["verdict"] == R.NOT_USABLE
+    assert next(x for x in R.verdicts(bad) if x["module"] == "[E1] weather")["verdict"] == R.NOT_USABLE
     unsure = _metrics([_row("b_daynight", "accuracy", 0.95, 0.85, 1.0, base=0.9),
                        _row("b_daynight", "kappa", 0.64, 0.0, 1.0, base=0.0)])
-    v = [x for x in R.verdicts(unsure) if x["module"] == "[E6] day/night"][0]
+    v = next(x for x in R.verdicts(unsure) if x["module"] == "[E6] day/night")
     assert v["verdict"] == R.INCONCLUSIVE and "straddles" in v["evidence"]
 
 
@@ -305,12 +305,12 @@ def test_verdict_recalibrated_threshold_and_counterfactual():
             _row("d_crosswalk_E10_frame", "precision", 0.9, 0.8, 1.0, base=0.35),
             _row("d_crosswalk_E10_frac", "roc_auc", 0.93, 0.88, 0.97, base=0.5),
             _row("d_crosswalk_E10_frac", "f1_cv_threshold", 0.82, 0.75, 0.88, base=0.35)]
-    e10 = [v for v in R.verdicts(_metrics(rows)) if v["module"].startswith("[E10]")][0]
+    e10 = next(v for v in R.verdicts(_metrics(rows)) if v["module"].startswith("[E10]"))
     assert e10["verdict"] == R.RECAL
     # A detector that never fires: recall 0 with a zero-width CI -> demonstrably fails.
     dead = [_row("d_crosswalk_E7_frame", "f1", 0.0, 0.0, 0.0, base=0.36),
             _row("d_crosswalk_E7_frame", "recall", 0.0, 0.0, 0.0, base=0.36)]
-    e7 = [v for v in R.verdicts(_metrics(dead)) if v["module"].startswith("[E7] crosswalk as shipped")][0]
+    e7 = next(v for v in R.verdicts(_metrics(dead)) if v["module"].startswith("[E7] crosswalk as shipped"))
     assert e7["verdict"] == R.NOT_USABLE
 
 

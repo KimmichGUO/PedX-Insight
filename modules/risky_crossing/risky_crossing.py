@@ -35,11 +35,12 @@ The pre-2026-09 construct is retained as `unsignalled_ratio`. It correlates -0.8
 (p < 0.0001) with `traffic_light_prob`: that was the confounded part.
 """
 
-import os
 import bisect
-import pandas as pd
-from modules.paths import RESULTS_ROOT
+import os
 
+import pandas as pd
+
+from modules.paths import RESULTS_ROOT
 
 # Signs that make a crossing "protected" (a marked crossing with priority): a protective sign
 # overrides a green vehicle light as evidence of risk. Class names of the two [E3] models
@@ -154,13 +155,10 @@ def detect_crossing_risk(
 
     # [E7] crosswalk. str() guards NaN cells (float) that would break .strip().
     df_crosswalk, crosswalk_available = _read_csv_or_empty(crosswalk_csv, ["frame_id", "crosswalk_detected"])
-    crosswalk_map = {}
-    for _, row in df_crosswalk.iterrows():
-        try:
-            crosswalk_frame_id = int(row["frame_id"])
-        except (ValueError, TypeError):
-            continue
-        crosswalk_map[crosswalk_frame_id] = str(row["crosswalk_detected"]).strip().lower() == "yes"
+    frame_ids = pd.to_numeric(df_crosswalk["frame_id"], errors="coerce")
+    detected = df_crosswalk["crosswalk_detected"].astype(str).str.strip().str.lower().eq("yes")
+    valid = frame_ids.notna()
+    crosswalk_map = dict(zip(frame_ids[valid].astype(int).tolist(), detected[valid].tolist()))
 
     df_sign, _ = _read_csv_or_empty(traffic_sign_csv, ["frame_id", "sign_classes_1", "sign_classes_2"])
     sign_map = {}
@@ -231,7 +229,6 @@ def detect_crossing_risk(
             light_observed = light_available and light_state in ("red", "green", "yellow")
             # [E7] carries one row per frame (carry-forward producer), so presence in
             # the map is a genuine observation; absence means the frame was not covered.
-            crosswalk_observed = crosswalk_available and frame_id in crosswalk_map
             crosswalk_present = crosswalk_map.get(frame_id, False)
 
             signs = signs_at(frame_id)

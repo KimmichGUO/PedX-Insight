@@ -14,7 +14,7 @@ This script does the preparation only; it downloads and analyses nothing:
                               outputs, for an eligibility check before spending GPU time:
                               the crawler files videos under the city it searched for, and
                               some titles show they are not footage of that city.
-  3. --archive                moves each legacy folder out of analysis_results/ (to
+  3. --archive                moves each re-runnable legacy folder out of analysis_results/ (to
                               analysis_results_legacy_archive/<date>/) so stale 1 Hz files
                               cannot mix with the new outputs. Without the flag nothing moves.
 
@@ -110,7 +110,7 @@ def main():
     if args.archive:
         dest_root = os.path.join(REPO, "analysis_results_legacy_archive", dt.date.today().isoformat())
         os.makedirs(dest_root, exist_ok=True)
-        for name in legacy["video_name"]:
+        for name in legacy.loc[legacy["video"].isin(driver["video"]), "video_name"]:
             src = os.path.join(REPO, "analysis_results", name)
             if os.path.isdir(src):
                 shutil.move(src, os.path.join(dest_root, name))

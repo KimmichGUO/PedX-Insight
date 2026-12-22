@@ -37,11 +37,11 @@ def _write_risk_fixture(d, light_rows=True):
                   "started_frame": [10, 30, 50], "ended_frame": [14, 34, 54]}
                  ).to_csv(os.path.join(d, "[C3]crossing_judge.csv"), index=False)
     if light_rows:
-        frames = list(range(0, 60))
+        frames = list(range(60))
         color = ["green" if 10 <= f <= 14 else "red" if 30 <= f <= 34 else "None" for f in frames]
         pd.DataFrame({"frame_id": frames, "main_light_color": color}
                      ).to_csv(os.path.join(d, "[E2]traffic_light.csv"), index=False)
-    pd.DataFrame({"frame_id": list(range(0, 60)), "crosswalk_detected": ["no"] * 60}
+    pd.DataFrame({"frame_id": list(range(60)), "crosswalk_detected": ["no"] * 60}
                  ).to_csv(os.path.join(d, "[E7]crosswalk_detection.csv"), index=False)
 
 
@@ -96,7 +96,7 @@ def test_missing_light_detector_is_not_risk():
         _write_risk_fixture(d, light_rows=False)
         r = _run_risk(d)
         assert r["risk"].isna().all(), r
-        assert (r["env_available"] == False).all()  # noqa: E712
+        assert (r["env_available"] == False).all()
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
@@ -112,7 +112,7 @@ def test_pedestrian_crossing_sign_ip_is_protective():
         _write_risk_fixture(d)
         # no sign: crosser 1 crosses during a GREEN vehicle light -> risky
         assert _run_risk(d).loc[1, "risk"] == "risky"
-        frames = list(range(0, 60))
+        frames = list(range(60))
         pd.DataFrame({"frame_id": frames, "sign_detected_1": ["Yes" if 8 <= f <= 16 else "No" for f in frames],
                       "sign_classes_1": ["ip" if 8 <= f <= 16 else "" for f in frames],
                       "sign_detected_2": "No", "sign_classes_2": ""}
@@ -135,6 +135,7 @@ def _restore_env(old):
 
 def test_completeness_gate():
     from pathlib import Path
+
     from modules.completeness import REQUIRED_OUTPUTS, missing_outputs
     d = Path(_tmpdir())
     try:
@@ -333,12 +334,12 @@ def test_inferential_runs_on_synthetic_data():
         city_effect = rng.normal(0, 0.6)
         for v in range(2 if c < 4 else 1):
             link = f"L{c}_{v}"
-            vids.append({"link": link, "pipeline_version": "dense_v2",
+            vids.append({"city": f"C{c}", "country": "X", "link": link, "video_name": f"C{c}_{link}", "pipeline_version": "dense_v2",
                          "traffic_light_prob": rng.uniform(0, 1),
                          "risky_crossing_coverage": rng.uniform(0.3, 1)})
             for i in range(40):
                 p = 1 / (1 + np.exp(-(-1.5 + city_effect)))
-                rows.append({"city": f"C{c}", "country": "X", "link": link, "track_id": i,
+                rows.append({"city": f"C{c}", "country": "X", "link": link, "city_link": f"C{c}_{link}", "track_id": i,
                              "run_red_light": int(rng.random() < p),
                              "risky_crossing": int(rng.random() < p) if i % 2 else None,
                              "crossing_speed_mps": 1.35 + 0.1 * city_effect + rng.normal(0, 0.3),

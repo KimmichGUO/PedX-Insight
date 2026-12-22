@@ -1,21 +1,25 @@
-import os
-import pandas as pd
 import ast
-from shapely.geometry import box, Point
+import os
+
+import pandas as pd
+from shapely.geometry import Point, box
+
 from modules.paths import RESULTS_ROOT
+
 
 def load_crosswalk_boxes(crosswalk_csv_path):
     df = pd.read_csv(crosswalk_csv_path)
     crosswalk_dict = {}
-    for _, row in df.iterrows():
-        frame_id = int(row["frame_id"])
-        detected = row["crosswalk_detected"] == "Yes"
-        if detected:
+    hits = df[df["crosswalk_detected"] == "Yes"]
+    parsed = {}  # [E7] repeats a box string over many frames
+    for frame_id, cell in zip(hits["frame_id"], hits["crosswalk_boxes"]):
+        if cell not in parsed:
             try:
-                boxes = ast.literal_eval(row["crosswalk_boxes"])
-                crosswalk_dict[frame_id] = [tuple(b) for b in boxes]
-            except:
-                continue
+                parsed[cell] = [tuple(b) for b in ast.literal_eval(cell)]
+            except (ValueError, SyntaxError, TypeError):
+                parsed[cell] = None
+        if parsed[cell] is not None:
+            crosswalk_dict[int(frame_id)] = parsed[cell]
     return crosswalk_dict
 
 def circle_overlaps_crosswalk(circle_center, radius, crosswalk_boxes):
@@ -73,7 +77,7 @@ def determine_crosswalk_usage(video_path, crossing_csv_path=None, track_csv_path
 
         for _, trow in person_track.iterrows():
             frame_id = int(trow["frame_id"])
-            x1, y1, x2, y2 = trow["x1"], trow["y1"], trow["x2"], trow["y2"]
+            x1, _y1, x2, y2 = trow["x1"], trow["y1"], trow["x2"], trow["y2"]
             cx = (x1 + x2) / 2
             cy = y2
             radius = (x2 - x1) / 2

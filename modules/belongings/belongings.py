@@ -1,11 +1,16 @@
+import math
 import os
+from collections import defaultdict
+
 import cv2
 import pandas as pd
-from ultralytics import YOLO
-import math
 import torch
-from collections import defaultdict
+from ultralytics import YOLO
+
+from modules.detection import NMS
+from modules.frames import frame_rate, frames_at
 from modules.paths import RESULTS_ROOT
+
 
 def run_belongings_detection(
     video_path,
@@ -46,9 +51,7 @@ def run_belongings_detection(
     df.sort_values(by=["frame_id", "track_id"], inplace=True)
 
     cap = cv2.VideoCapture(video_path)
-    fps = cap.get(cv2.CAP_PROP_FPS)
-    if fps <= 0:
-        fps = 30.0
+    fps = frame_rate(cap)
     analyze_every_n_frames = max(1, math.ceil(fps * analyze_interval_sec))
     print(f"Video FPS: {fps:.2f}, analyzing every {analyze_every_n_frames} frames (~{analyze_interval_sec}s)")
 
@@ -56,31 +59,21 @@ def run_belongings_detection(
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model.to(device)
 
-    # FIX #24: aggregate per pedestrian with a VOTE instead of an OR-latch, and read frames
-    # on demand instead of caching the whole video to RAM. For each track we count how many of
-    # its analyzed frames each item was detected in; the item is reported present only if that
-    # fraction reaches `vote_fraction` (so one lucky single-frame detection no longer latches an
-    # item on for the whole pedestrian).
-    detect_counts = defaultdict(lambda: {name: 0 for name in TARGET_CLASSES.values()})
-    frame_counts = defaultdict(int)  # analyzed frames actually processed per track (vote denominator)
-    first_frame = {}                 # first analyzed frame per track, kept for the frame_id column
+    # An item counts for a track only when it is detected in at least `vote_fraction` of the
+    # track's inspected frames, so one lucky detection does not mark the whole track.
+    detect_counts = defaultdict(lambda: dict.fromkeys(TARGET_CLASSES.values(), 0))
+    frame_counts = defaultdict(int)  # inspected frames per track (vote denominator)
+    first_frame = {}                 # first inspected frame per track, for the frame_id column
 
-    # Only the sampled frames that actually carry tracking rows need to be decoded.
-    analyzed_fids = sorted(
-        fid for fid in df["frame_id"].unique() if fid % analyze_every_n_frames == 0
-    )
+    # [B1] is already at the analysis cadence. Its frame_id is 1-based.
+    rows_by_frame = df.groupby("frame_id")
 
-    for fid in analyzed_fids:
-        frame_data = df[df["frame_id"] == fid]
-        # Read this frame on demand. tracking frame_id is 1-indexed while OpenCV's
-        # CAP_PROP_POS_FRAMES is 0-indexed, so seek to fid - 1. If the video is missing/deleted
-        # the read fails and we simply skip (empty output stays a valid header-only CSV).
-        cap.set(cv2.CAP_PROP_POS_FRAMES, fid - 1)
-        success, frame = cap.read()
-        if not success or frame is None:
+    for position, frame in frames_at(cap, [fid - 1 for fid in rows_by_frame.groups]):
+        if frame is None:
             continue
+        fid = position + 1
 
-        for _, row in frame_data.iterrows():
+        for _, row in rows_by_frame.get_group(fid).iterrows():
             track_id = int(row["track_id"])
             x1, y1, x2, y2 = map(int, [row["x1"], row["y1"], row["x2"], row["y2"]])
             crop = frame[y1:y2, x1:x2]
@@ -88,7 +81,7 @@ def run_belongings_detection(
             if crop.size == 0:
                 continue
 
-            result = model(crop, verbose=False)[0]
+            result = model(crop, verbose=False, **NMS)[0]
 
             detected = set()
             for det in result.boxes.data.cpu().numpy():
@@ -103,19 +96,22 @@ def run_belongings_detection(
 
     cap.release()
 
+    # A track without any inspected frame gets NA, not 0.
     results_list = []
-    for track_id in sorted(frame_counts.keys()):
-        total = frame_counts[track_id]
+    for track_id, track_frame in df.groupby("track_id")["frame_id"].min().items():
+        track_id = int(track_id)
+        total = frame_counts.get(track_id, 0)
         item_flags = {
-            name: (1 if detect_counts[track_id][name] / total >= vote_fraction else 0)
+            name: (int(detect_counts[track_id][name] / total >= vote_fraction) if total else pd.NA)
             for name in TARGET_CLASSES.values()
         }
         results_list.append({
-            "frame_id": first_frame[track_id],
+            "frame_id": first_frame.get(track_id, track_frame),
             "track_id": track_id,
             **item_flags,
         })
 
     df_out = pd.DataFrame(results_list, columns=["frame_id", "track_id"] + list(TARGET_CLASSES.values()))
+    df_out = df_out.astype(dict.fromkeys(TARGET_CLASSES.values(), "Int64"))
     df_out.to_csv(output_csv_path, index=False)
     print(f"Belongings detection completed. Results saved to {output_csv_path}")

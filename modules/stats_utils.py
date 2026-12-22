@@ -7,28 +7,29 @@ single busy video dominate a group rate -- Manila alone contributes 358 of the 1
 
 The helpers here make the clustering explicit:
 
-  * `rate_with_ci`      -- a pooled rate with a CLUSTER bootstrap CI (resample whole
-                           cities, not pedestrians; Field & Welsh 2007), plus its n and
-                           number of clusters, blanked below a minimum support.
-  * `cluster_bootstrap_ci` -- the same resampling for an arbitrary statistic.
+  * `rate_with_ci`      -- a pooled rate or mean with a cluster-robust t interval (cities
+                           are the clusters), plus its n and number of clusters, blanked
+                           below a minimum support.
+  * `cluster_corr_ci`   -- a cluster-bootstrap CI for Pearson r (resample whole cities;
+                           Field & Welsh 2007).
   * `bh_fdr`            -- Benjamini-Hochberg q-values (statsmodels).
   * `city_level`        -- collapse video rows to one row per city before any city-level
                            correlation, so a city with three videos is not counted thrice
                            against socio-economic covariates that are constant within it.
 
-Everything is seeded so the published tables are reproducible run-to-run.
+The bootstrap is seeded so the published tables are reproducible run-to-run.
 """
 
 import numpy as np
 import pandas as pd
+from scipy import stats
 
 # Minimum support before a rate is published. A rate below this is written as blank (the
 # Visualizer importer skips blank cells) with its n still shown, so a thin cell is visible
 # rather than plotted as a confident percentage.
 MIN_N = 10
 MIN_CLUSTERS = 2
-# Fewer clusters than this and a cluster bootstrap CI is not meaningful (the resampling
-# distribution has too few distinct support points); the CI is left blank.
+# Fewer clusters than this and a clustered CI is not meaningful; the CI is left blank.
 MIN_CLUSTERS_FOR_CI = 5
 N_BOOT = 2000
 SEED = 20261009
@@ -38,10 +39,18 @@ def _as_numeric(s):
     return pd.to_numeric(s, errors="coerce")
 
 
-def rate_with_ci(values, clusters, *, scale=1.0, n_boot=N_BOOT, seed=SEED, alpha=0.05,
+def rate_with_ci(values, clusters, *, scale=1.0, bounds=(0.0, 1.0), alpha=0.05,
                  min_n=MIN_N, min_clusters=MIN_CLUSTERS,
                  min_clusters_for_ci=MIN_CLUSTERS_FOR_CI):
-    """Pooled mean of a 0/1 (or numeric) series with a cluster-bootstrap percentile CI.
+    """Pooled mean of a 0/1 (or numeric) series with a cluster-robust t interval.
+
+    The mean is a ratio estimator (sum of values / number of observations). Its variance is
+    linearised over clusters, and the quantile is t with k-1 degrees of freedom. A percentile
+    cluster bootstrap undercovers with few clusters (about 0.83 for 5), so it is not used here.
+
+    `bounds` is the range of a rate or proportion. The interval is clipped to it, and it is
+    blank when the estimate lies on a bound (0 or 100 percent), because the between-cluster
+    variance is not estimable there. Pass `bounds=None` for an unbounded quantity.
 
     Returns a dict: estimate, ci_low, ci_high, n, n_clusters. NA observations are dropped
     (an undetermined observation is not a 0). `scale=100` reports percentages.
@@ -54,16 +63,16 @@ def rate_with_ci(values, clusters, *, scale=1.0, n_boot=N_BOOT, seed=SEED, alpha
     out = {"estimate": None, "ci_low": None, "ci_high": None, "n": n, "n_clusters": k}
     if n < min_n or k < min_clusters:
         return out
-    out["estimate"] = float(v.mean()) * scale
-    if k < min_clusters_for_ci:
+    mean = float(v.mean())
+    out["estimate"] = mean * scale
+    if k < min_clusters_for_ci or (bounds is not None and mean in bounds):
         return out
-    # Ratio estimator over resampled clusters: sum of values / count of observations.
-    g = pd.DataFrame({"v": v.values, "c": c.values}).groupby("c")["v"].agg(["sum", "count"])
-    sums, counts = g["sum"].to_numpy(float), g["count"].to_numpy(float)
-    rng = np.random.default_rng(seed)
-    idx = rng.integers(0, k, size=(n_boot, k))
-    boot = sums[idx].sum(axis=1) / counts[idx].sum(axis=1)
-    lo, hi = np.quantile(boot, [alpha / 2, 1 - alpha / 2])
+    g = pd.DataFrame({"v": v.to_numpy(float), "c": c.to_numpy()}).groupby("c")["v"].agg(["sum", "count"])
+    residual = g["sum"].to_numpy(float) - mean * g["count"].to_numpy(float)
+    half = stats.t.ppf(1 - alpha / 2, k - 1) * np.sqrt(k / (k - 1) * np.sum(residual ** 2)) / n
+    lo, hi = mean - half, mean + half
+    if bounds is not None:
+        lo, hi = np.clip([lo, hi], *bounds)
     out["ci_low"], out["ci_high"] = float(lo) * scale, float(hi) * scale
     return out
 
@@ -87,30 +96,29 @@ def rate_columns(frame, metrics, cluster_col, *, scale=1.0, names=None, **kw):
     return row
 
 
-def cluster_bootstrap_ci(frame, cluster_col, stat_fn, *, n_boot=N_BOOT, seed=SEED,
-                         alpha=0.05, min_clusters_for_ci=MIN_CLUSTERS_FOR_CI):
-    """Percentile CI for `stat_fn(frame)` by resampling whole clusters with replacement.
+def cluster_corr_ci(frame, cluster_col, x, y, *, n_boot=N_BOOT, seed=SEED, alpha=0.05,
+                    min_clusters_for_ci=MIN_CLUSTERS_FOR_CI):
+    """Percentile CI for Pearson r of x and y by resampling whole clusters with replacement.
 
-    Resampled duplicates of a cluster get distinct ids so stat_fn may itself group by
-    cluster. Iterations where stat_fn returns NaN (e.g. a constant column) are dropped.
+    Each replicate is computed from per-cluster sums. Replicates in which x or y is constant
+    are dropped. x and y must be complete.
     """
-    clusters = frame[cluster_col].dropna().unique()
-    if len(clusters) < min_clusters_for_ci:
+    frame = frame.dropna(subset=[cluster_col])
+    code, clusters = pd.factorize(frame[cluster_col])
+    k = len(clusters)
+    if k < min_clusters_for_ci:
         return None, None
-    parts = {cid: grp for cid, grp in frame.groupby(cluster_col)}
-    rng = np.random.default_rng(seed)
-    stats = []
-    for _ in range(n_boot):
-        pick = rng.choice(clusters, size=len(clusters), replace=True)
-        sample = pd.concat(
-            [parts[cid].assign(**{cluster_col: f"{cid}#{i}"}) for i, cid in enumerate(pick)],
-            ignore_index=True)
-        s = stat_fn(sample)
-        if s is not None and np.isfinite(s):
-            stats.append(s)
-    if len(stats) < n_boot // 2:
+    a, b = (frame[c].to_numpy(float) - frame[c].mean() for c in (x, y))
+    sums = np.stack([np.bincount(code, v, minlength=k)
+                     for v in (np.ones(len(a)), a, b, a * a, b * b, a * b)], axis=1)
+    pick = np.random.default_rng(seed).integers(0, k, size=(n_boot, k))
+    n, sa, sb, saa, sbb, sab = sums[pick].sum(axis=1).T
+    va, vb = saa - sa * sa / n, sbb - sb * sb / n
+    ok = (va > 1e-9 * saa) & (vb > 1e-9 * sbb)
+    if ok.sum() < n_boot // 2:
         return None, None
-    lo, hi = np.quantile(stats, [alpha / 2, 1 - alpha / 2])
+    r = (sab - sa * sb / n)[ok] / np.sqrt(va[ok] * vb[ok])
+    lo, hi = np.quantile(r, [alpha / 2, 1 - alpha / 2])
     return float(lo), float(hi)
 
 
@@ -177,3 +185,19 @@ def age_band(age):
     are also only accurate to several years, so bands are the honest resolution.
     """
     return pd.cut(_as_numeric(age), bins=AGE_BINS, labels=AGE_LABELS, right=False)
+
+
+def drop_conflicting_videos(*frames):
+    """Remove every video id listed under more than one city cluster, from all frames.
+
+    Each frame needs the columns `link` and `cluster`. The city of such a video is unknown,
+    and keeping both rows would count its pedestrians twice.
+    """
+    rows = pd.concat([f[["link", "cluster"]] for f in frames], ignore_index=True)
+    counts = rows.groupby("link")["cluster"].nunique()
+    bad = counts[counts > 1].index
+    if len(bad):
+        named = "; ".join(f"{link} ({', '.join(sorted(rows.loc[rows['link'] == link, 'cluster'].unique()))})"
+                          for link in bad)
+        print(f"WARNING: video listed under more than one city, excluded from city statistics: {named}")
+    return tuple(f[~f["link"].isin(bad)] for f in frames)

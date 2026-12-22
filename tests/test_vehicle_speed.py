@@ -28,8 +28,12 @@ import numpy as np
 import pandas as pd
 
 from modules.insights.vehicle_speed import (
-    OUTPUT_COLUMNS, _load_crosswalk_boxes, compute_vehicle_speeds,
-    fit_lane_width_plane, fit_ped_height_plane, run_vehicle_speed,
+    OUTPUT_COLUMNS,
+    _load_crosswalk_boxes,
+    compute_vehicle_speeds,
+    fit_lane_width_plane,
+    fit_ped_height_plane,
+    run_vehicle_speed,
 )
 
 FPS = 15.0
@@ -37,7 +41,7 @@ DT = 1.0 / FPS
 
 # A camera-still [B3] stub: the per-step gate defaults to [S1]'s 0.5 px, so fixtures
 # that mean "the camera was not moving" must say so with step_px, not by omission.
-OPEN_GATE = dict(ego_max_step_px=1e9, ego_max_expansion=1e9)
+OPEN_GATE = {"ego_max_step_px": 1e9, "ego_max_expansion": 1e9}
 
 
 def make_track(track_id=1, n=20, x0=100.0, speed_px_s=100.0, y2=500.0,
@@ -241,7 +245,8 @@ def test_fit_lane_width_plane():
         assert abs((a * 400 + b) - 100.0 / 3.5) < 1e-6, fit
         # one-sided detections (zero coords) contribute nothing
         zero = os.path.join(tmp, "zeros.csv")
-        d0 = d.copy(); d0[["right_x1", "right_x2"]] = 0
+        d0 = d.copy()
+        d0[["right_x1", "right_x2"]] = 0
         pd.concat([d0] * 30, ignore_index=True).to_csv(zero, index=False)
         assert fit_lane_width_plane(zero) is None
         assert fit_lane_width_plane(os.path.join(tmp, "missing.csv")) is None

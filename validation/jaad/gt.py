@@ -27,6 +27,7 @@ Encodings (checked against jaad_data.py and the XML, not assumed):
 import argparse
 import importlib.util
 import os
+import sys
 import xml.etree.ElementTree as ET
 
 import numpy as np
@@ -254,4 +255,5 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(errors="backslashreplace")
     main()

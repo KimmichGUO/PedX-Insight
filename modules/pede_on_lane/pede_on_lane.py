@@ -1,7 +1,8 @@
-import pandas as pd
-import numpy as np
-from shapely.geometry import Polygon, Point
 import os
+
+import pandas as pd
+from shapely.geometry import Point, Polygon
+
 from modules.paths import RESULTS_ROOT
 
 OUTPUT_COLUMNS = ["track_id", "entered_lane", "start_frame", "end_frame"]
@@ -31,8 +32,14 @@ def pedestrian_on_lane(video_path, tracking_csv_path=None, lane_csv_path=None, o
     tracking_df = pd.read_csv(tracking_csv_path)
     lane_df = pd.read_csv(lane_csv_path)
 
+    # lane_detection writes all-zero coordinates for an undetected side; such a row has no
+    # lane polygon. Only frames with a tracked pedestrian are needed.
+    left = lane_df[['left_x1', 'left_y1', 'left_x2', 'left_y2']].ne(0).any(axis=1)
+    right = lane_df[['right_x1', 'right_y1', 'right_x2', 'right_y2']].ne(0).any(axis=1)
+    wanted = lane_df['frame'].isin(tracking_df['frame_id'])
+
     lane_polygons = {}
-    for _, row in lane_df.iterrows():
+    for _, row in lane_df[left & right & wanted].iterrows():
         frame_id = int(row['frame'])
         poly = build_lane_polygon(row)
         lane_polygons[frame_id] = poly
@@ -46,7 +53,7 @@ def pedestrian_on_lane(video_path, tracking_csv_path=None, lane_csv_path=None, o
         if frame_id not in lane_polygons:
             continue
 
-        x1, y1, x2, y2 = row['x1'], row['y1'], row['x2'], row['y2']
+        x1, _y1, x2, y2 = row['x1'], row['y1'], row['x2'], row['y2']
         center_x = (x1 + x2) / 2
         center_y = y2  # foot-point (ground contact); the lane polygon lives on the ground plane
         radius = (x2 - x1) / 2

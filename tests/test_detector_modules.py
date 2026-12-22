@@ -250,7 +250,7 @@ def test_sgdepth_loads_without_pretrained_backbones(monkeypatch, recwarn):
         raise AssertionError("torch hub download")
 
     monkeypatch.setattr(api, "load_state_dict_from_url", no_network)
-    monkeypatch.setattr(SGD.torch, "load", lambda *args, **kwargs: state)
+    monkeypatch.setattr(SGD, "load_checkpoint", lambda **kwargs: state)
     recwarn.clear()
     SGD.SGDepth_Model()
     assert not [w for w in recwarn if "pretrained" in str(w.message) or "weights" in str(w.message)]

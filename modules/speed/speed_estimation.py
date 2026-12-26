@@ -32,7 +32,13 @@ import re
 import numpy as np
 import pandas as pd
 
-from modules.ground_plane import GroundPlane, frame_size, pedestrian_plane, smooth_row
+from modules.ground_plane import (
+    GroundPlane,
+    frame_size,
+    height_jitter,
+    pedestrian_plane,
+    smooth_row,
+)
 from modules.mapping_utils import clean_mapping, find_city_in_mapping
 from modules.paths import RESULTS_ROOT
 
@@ -536,7 +542,7 @@ def run_speed_estimation(video_path, trajectory_csv=None, mapping_csv="mapping.c
         # An uncompensated translating camera is the single largest speed-inflation source,
         # so a track measured mostly while driving is never reliable.
         reliable = bool(median_dt <= 0.2 and n_steps >= min_samples
-                        and median_h >= 40 and height_cv < 0.35 and aspect_ok
+                        and median_h >= 40 and height_jitter(h_px, w_px) < 0.35 and aspect_ok
                         and ego_static_frac >= 0.8)
 
         rows.append({

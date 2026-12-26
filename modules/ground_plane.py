@@ -107,6 +107,19 @@ class GroundPlane:
         return replace(self, b=float(np.median(rest)))
 
 
+def height_jitter(h_px, w_px):
+    """Coefficient of variation of the box height that is not perspective.
+
+    The box of a person who walks toward the camera grows in both directions. An occluded or
+    merged box changes its height at the same width. The width follows the stride, so its
+    median over 15 samples (1 s on dense tracks) is the reference.
+    """
+    h = np.asarray(h_px, dtype=float)
+    w = pd.Series(np.asarray(w_px, dtype=float)).rolling(15, center=True, min_periods=1).median()
+    ratio = h / w.to_numpy() if (w > 0).all() else h
+    return float(np.std(ratio) / np.mean(ratio)) if np.mean(ratio) > 0 else float("nan")
+
+
 def pedestrian_plane(ped_df, assumed_height_m, size):
     """Plane fitted to all pedestrians of a video, else one from the default camera height.
 
@@ -188,7 +201,7 @@ def fit_ped_height_plane(ped_df, assumed_height_m=1.7):
     if ped_df is None or len(ped_df) == 0 or not need.issubset(ped_df.columns):
         return None, None, 0
     d = ped_df[["track_id", "x1", "y1", "x2", "y2"]].astype(
-        {"x1": float, "y1": float, "x2": float, "y2": float}).copy()
+        {"x1": float, "y1": float, "x2": float, "y2": float}).reset_index(drop=True)
     d["h"] = d["y2"] - d["y1"]
     d["w"] = d["x2"] - d["x1"]
     d = d[(d["h"] > PED_MIN_BBOX_H_PX) & (d["w"] > PED_MIN_BBOX_W_PX)]
@@ -199,13 +212,11 @@ def fit_ped_height_plane(ped_df, assumed_height_m=1.7):
     if d.empty:
         return None, None, 0
 
-    g = d.groupby("track_id").agg(h=("h", "median"), y=("y2", "median"),
-                                  n=("h", "size"), sd=("h", "std"), mu=("h", "mean"))
-    g = g[g["n"] >= PED_MIN_SAMPLES_PER_TRACK]
-    if g.empty:
-        return None, None, 0
-    cv = g["sd"].fillna(0.0) / g["mu"].clip(lower=1e-6)
-    g = g[cv < PED_MAX_HEIGHT_CV]
+    d["cv"] = d.groupby("track_id")["h"].transform(
+        lambda h: height_jitter(h, d.loc[h.index, "w"]))
+    g = d.groupby("track_id").agg(h=("h", "median"), y=("y2", "median"), n=("h", "size"),
+                                  cv=("cv", "first"))
+    g = g[(g["n"] >= PED_MIN_SAMPLES_PER_TRACK) & (g["cv"] < PED_MAX_HEIGHT_CV)]
     if len(g) < PED_MIN_TRACKS:
         return None, None, 0
 

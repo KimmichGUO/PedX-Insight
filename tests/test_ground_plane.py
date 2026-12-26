@@ -7,7 +7,14 @@ import pandas as pd
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from modules.ground_plane import DEFAULT_HFOV_DEG, GroundPlane, frame_size, smooth_row
+from modules.ground_plane import (
+    DEFAULT_HFOV_DEG,
+    GroundPlane,
+    fit_ped_height_plane,
+    frame_size,
+    height_jitter,
+    smooth_row,
+)
 from modules.insights import pet_conflicts, social_groups, vehicle_speed
 from modules.speed import speed_estimation
 from modules.waiting_time_pede import waiting_time_pede
@@ -109,6 +116,18 @@ def test_smooth_row_keeps_lines_and_removes_jitter():
 def test_frame_size_without_video_meta(tmp_path):
     assert frame_size(tmp_path, pd.DataFrame({"x2": [900], "y2": [700]})) == (1280, 720)
     assert frame_size(tmp_path, pd.DataFrame({"x2": [1800], "y2": [700]})) == (1920, 1080)
+
+
+def test_growing_boxes_are_perspective_and_shrunken_boxes_are_occlusion():
+    t = np.arange(0, 14, 1 / FPS)
+    toward = pd.concat([track(i, t, i / 4 - 1.5, 24 + i - WALK * t) for i in range(12)])
+    one = toward[toward["track_id"] == 0]
+    h, w = one["y2"] - one["y1"], one["x2"] - one["x1"]
+    assert np.std(h) / np.mean(h) > 0.35 and height_jitter(h, w) < 0.05
+    occluded = np.where(t > 5, 60.0, 170.0)
+    assert height_jitter(occluded, np.full(t.size, 50.0)) > 0.35
+    a, b, n = fit_ped_height_plane(toward)
+    assert n == 12 and 1 / a == pytest.approx(CAMERA_HEIGHT_M, rel=0.05)
 
 
 @pytest.mark.parametrize("pitch", [0, 10])

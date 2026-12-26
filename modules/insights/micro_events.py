@@ -43,7 +43,13 @@ import os
 import numpy as np
 import pandas as pd
 
-from modules.ground_plane import GroundPlane, frame_size, pedestrian_plane, smooth_row
+from modules.ground_plane import (
+    GroundPlane,
+    frame_size,
+    height_jitter,
+    pedestrian_plane,
+    smooth_row,
+)
 from modules.paths import RESULTS_ROOT
 from modules.speed.speed_estimation import (
     WAIT_SPEED_MPS,
@@ -342,7 +348,7 @@ def compute_step_speeds(g, cam_at, stripe_a, stripe_b, assumed_height_m, video_p
         "ego_static_frac": n_valid / (n_valid + n_moving) if n_valid + n_moving else 0.0,
         "median_dt": float(np.median(step_dts)) if step_dts else float("nan"),
         "median_h_px": float(np.median(h_px)),
-        "height_cv": float(np.std(h_px) / np.mean(h_px)) if np.mean(h_px) > 0 else float("nan"),
+        "height_jitter": height_jitter(h_px, g["x2"].to_numpy() - g["x1"].to_numpy()),
     }
     return t, per_step, diag
 
@@ -353,7 +359,7 @@ def _internal_reliable(diag, min_samples=3):
                 and diag["n_valid_steps"] >= min_samples
                 and diag["median_h_px"] >= 40
                 and diag.get("ego_static_frac", 1.0) >= 0.8
-                and diag["height_cv"] == diag["height_cv"] and diag["height_cv"] < 0.35)
+                and diag["height_jitter"] < 0.35)
 
 
 # =============================================================================

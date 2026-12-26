@@ -161,12 +161,12 @@ def test_crossed_info_keeps_unobserved_as_na(tmp_path, monkeypatch):
         "[C3]crossing_judge.csv": {"track_id": [1], "crossed": [True]},
         "[C5]red_light_runner.csv": {"track_id": [1], "ran_red_light": [None]},
         "[S1]pedestrian_speed.csv": {"track_id": [1], "crossing_speed_mps": [1.2],
-                                     "reliable": [False]},
+                                     "reliable": [False], "depth_frac": [0.4]},
     })
     crossed_info.extract_pedestrian_info(VIDEO)
     row = pd.read_csv(folder / "[C7]crossing_pe_info.csv").iloc[0]
     assert pd.isna(row["run_red_light"]) and pd.isna(row["backpack"]) and pd.isna(row["vest"])
-    assert not row["speed_reliable"]
+    assert not row["speed_reliable"] and row["speed_depth_frac"] == 0.4
 
 
 def test_unanalysed_samples_are_not_counted_as_absent(tmp_path, monkeypatch):
@@ -194,7 +194,7 @@ def test_unanalysed_samples_are_not_counted_as_absent(tmp_path, monkeypatch):
     assert float(summary["Crack_prob"]) == 1.0 and float(summary["Potholes_prob"]) == 0.0
 
 
-def test_pet_stripe_scale_is_constant(tmp_path, monkeypatch):
+def test_pet_compares_both_agents_in_metres_on_one_plane(tmp_path, monkeypatch):
     frames = list(range(1, 91, 3))
     _folder(tmp_path, monkeypatch, pet, {
         "[B2]dense_tracks.csv": _boxes(frames),
@@ -205,9 +205,12 @@ def test_pet_stripe_scale_is_constant(tmp_path, monkeypatch):
     })
     seen = []
     monkeypatch.setattr(pet, "pet_from_tracks",
-                        lambda ped, veh, scale_fn, **kw: seen.append(scale_fn) or [])
+                        lambda ped, veh, scale_fn, **kw: seen.append((ped, veh, scale_fn)) or [])
     pet.run_pet_conflicts(VIDEO, mapping_csv=None)
-    assert seen[0](0.0) == seen[0](1000.0) == 100.0
+    ped, veh, cell = seen[0]
+    assert cell(0.0) == cell(1000.0) == 1.0
+    assert np.allclose(ped[["x", "y"]], veh[["x", "y"]])     # same boxes, same positions
+    assert np.allclose(np.diff(ped["x"]), np.diff(_boxes(frames)["x1"][:len(ped)]) / 100.0)
 
 
 def test_vehicle_step_uses_camera_state_of_its_own_interval():

@@ -21,6 +21,7 @@ import os
 import numpy as np
 import pandas as pd
 
+from modules.ground_plane import frame_size, pedestrian_plane, smooth_row
 from modules.paths import RESULTS_ROOT
 from modules.speed.speed_estimation import _resolve_assumed_height_m, _rolling_median, chord_speeds
 
@@ -96,6 +97,7 @@ def run_waiting_time_analysis(video_path, csv_path=None, output_csv=None,
         return (np.interp(frame_ids, ego_fx[0], ego_fx[1]),
                 np.interp(frame_ids, ego_fy[0], ego_fy[1]))
 
+    video_plane = pedestrian_plane(df, assumed_height_m, frame_size(output_dir, df))
     results = []
     for track_id, g in df.groupby("track_id"):
         g = g.sort_values("timestamp").reset_index(drop=True)
@@ -107,19 +109,24 @@ def run_waiting_time_analysis(video_path, csv_path=None, output_csv=None,
         cx, cy = cam_at(fr)
         # Ego-compensate BEFORE smoothing (smoothed foot minus raw camera diffs
         # re-injected camera shake as fake pedestrian motion).
-        foot_x = (g["x1"].to_numpy(dtype=float) + g["x2"].to_numpy(dtype=float)) / 2.0 - cx
-        foot_y = g["y2"].to_numpy(dtype=float) - cy
+        img_x = (g["x1"].to_numpy(dtype=float) + g["x2"].to_numpy(dtype=float)) / 2.0
+        img_y = g["y2"].to_numpy(dtype=float, copy=True)
+        foot_x, foot_y = img_x - cx, img_y - cy
         gaps = np.diff(t)
         breaks = np.flatnonzero(~np.isfinite(gaps) | (gaps <= 0) | (gaps > max_gap_seconds)) + 1
         for indices in np.split(np.arange(len(t)), breaks):
-            foot_x[indices] = _rolling_median(foot_x[indices], smooth_window)
-            foot_y[indices] = _rolling_median(foot_y[indices], smooth_window)
+            for x in (foot_x, img_x):
+                x[indices] = _rolling_median(x[indices], smooth_window)
+            for y in (foot_y, img_y):
+                y[indices] = smooth_row(t[indices], _rolling_median(y[indices], smooth_window))
 
         h_avg = 0.5 * (h_px[:-1] + h_px[1:])
         valid = (np.isfinite(gaps) & (gaps > 0) & (gaps <= max_gap_seconds)
                  & np.isfinite(h_avg) & (h_avg > 1)
                  & np.isfinite(np.diff(foot_x)) & np.isfinite(np.diff(foot_y)))
-        speeds = chord_speeds(t, foot_x, foot_y, h_avg / assumed_height_m, valid)
+        plane = video_plane.through_person(g["y2"], h_px, assumed_height_m)
+        ground_x, ground_y, on_ground = plane.path(img_x, img_y, foot_x, foot_y)
+        speeds = chord_speeds(t, ground_x, ground_y, valid & on_ground)
 
         waiting_total = 0.0
         observed_duration = 0.0

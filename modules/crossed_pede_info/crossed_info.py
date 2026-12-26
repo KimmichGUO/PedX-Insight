@@ -83,7 +83,7 @@ def extract_pedestrian_info(
         'track_id', 'crossed', 'nearby_count_beginning', 'nearby_count_whole',
         'risky_crossing', 'run_red_light', 'crosswalk_use_or_not',
         'gender', 'age', 'phone_using',
-        'walking_speed_mps', 'crossing_speed_mps', 'decision_delay_s', 'speed_reliable',
+        'walking_speed_mps', 'crossing_speed_mps', 'decision_delay_s', 'speed_reliable', 'speed_depth_frac',
         *belongings_cols,
         *clothing_cols
     ]
@@ -168,6 +168,7 @@ def extract_pedestrian_info(
             'crossing_speed_mps': _sp('crossing_speed_mps'),
             'decision_delay_s': _sp('decision_delay_s'),
             'speed_reliable': _sp('reliable'),
+            'speed_depth_frac': _sp('depth_frac'),
             **belongings_result,
             **clothing_result
         }

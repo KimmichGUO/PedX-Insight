@@ -43,6 +43,7 @@ import os
 import numpy as np
 import pandas as pd
 
+from modules.ground_plane import GroundPlane, frame_size, pedestrian_plane, smooth_row
 from modules.paths import RESULTS_ROOT
 from modules.speed.speed_estimation import (
     WAIT_SPEED_MPS,
@@ -271,14 +272,15 @@ def detect_events(states, t, per_step, window_s=None, reliable=False,
     }
 
 
-def compute_step_speeds(g, cam_at, stripe_a, stripe_b, assumed_height_m,
+def compute_step_speeds(g, cam_at, stripe_a, stripe_b, assumed_height_m, video_plane,
                         smooth_window=3, max_step_speed_mps=MAX_STEP_SPEED_MPS,
                         static_at=None):
     """Per-step metric speeds for one sorted track dataframe.
 
     Replicates [S1]speed_estimation's loop exactly: ego-compensate before
-    smoothing, stripe ground-plane scale when plausible for this track,
-    per-track bbox-height prior otherwise, the camera-still gate ``static_at``
+    smoothing, stripe ground plane when plausible for this track, else ``video_plane``
+    (pedestrian_plane) moved to the track's own bbox height, positions in metres on the
+    road, the camera-still gate ``static_at``
     (ego_static_gate) and the same outlier guard.
     Returns (t_rows, per_step, diagnostics) where per_step[i] covers
     [t[i], t[i+1]] and is None for an invalid/outlier step.
@@ -300,12 +302,18 @@ def compute_step_speeds(g, cam_at, stripe_a, stripe_b, assumed_height_m,
         if not (0.9 <= implied_h <= 2.8):
             use_stripe = False
 
+    plane = (GroundPlane(stripe_a, stripe_b, video_plane.frame_size) if use_stripe
+             else video_plane.through_person(raw_fy, h_px, assumed_height_m))
+    ground_x, ground_y, on_ground = plane.path(
+        _rolling_median(raw_fx, smooth_window), smooth_row(t, foot_y_img),
+        foot_x, smooth_row(t, foot_y))
+
     per_step, step_dts = [], []
     n_moving = 0
     for i in range(len(g) - 1):
         dt = t[i + 1] - t[i]
         h_avg = 0.5 * (h_px[i] + h_px[i + 1])
-        if dt <= 0 or h_avg <= 1:
+        if dt <= 0 or h_avg <= 1 or not on_ground[i]:
             per_step.append(None)
             continue
         if static_at is not None and not static_at(fr[i + 1]):
@@ -321,11 +329,11 @@ def compute_step_speeds(g, cam_at, stripe_a, stripe_b, assumed_height_m,
             scale = h_avg / assumed_height_m
         dxp = foot_x[i + 1] - foot_x[i]
         dyp = foot_y[i + 1] - foot_y[i]
-        v = (math.hypot(dxp, dyp) / scale) / dt
-        if v > max_step_speed_mps:
+        if (math.hypot(dxp, dyp) / scale) / dt > max_step_speed_mps:
             per_step.append(None)
             continue
-        per_step.append(v)
+        per_step.append(math.hypot(ground_x[i + 1] - ground_x[i],
+                                   ground_y[i + 1] - ground_y[i]) / dt)
         step_dts.append(dt)
 
     n_valid = sum(1 for v in per_step if v is not None)
@@ -483,13 +491,14 @@ def run_micro_events(video_path, trajectory_csv=None, mapping_csv="mapping.csv",
     static_at = ego_static_gate(os.path.join(output_dir, "[B3]ego_motion.csv"), df,
                                 _trajectory_fps(df, output_dir))
 
+    video_plane = pedestrian_plane(df, assumed_height_m, frame_size(output_dir, df))
     rows = []
     for track_id, g in df.groupby("track_id"):
         g = g.sort_values("timestamp").reset_index(drop=True)
         if len(g) < 2:
             continue
         t, per_step, diag = compute_step_speeds(
-            g, cam_at, stripe_a, stripe_b, assumed_height_m,
+            g, cam_at, stripe_a, stripe_b, assumed_height_m, video_plane,
             smooth_window=smooth_window, max_step_speed_mps=max_step_speed_mps,
             static_at=static_at)
         if diag["n_valid_steps"] == 0:

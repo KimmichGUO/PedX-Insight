@@ -166,6 +166,14 @@ The per-video median flows into `[A1]video_info.csv` as `measured_avg_walking_sp
 > Note: within-video/relative speed is trustworthy; absolute cross-city m/s is approximate on
 > uncalibrated monocular footage — gate on the `reliable` flag.
 
+Speeds, waiting time, PET and groups are measured between positions on the road
+([`modules/ground_plane.py`](modules/ground_plane.py)). Sideways motion needs the scale only. Motion toward or
+away from the camera also needs the focal length, which is computed from an assumed horizontal field of view.
+Set `PEDX_CAMERA_HFOV_DEG` (default 70) when the camera is known; wide dashcams reach 100 degrees and more.
+The error of this component is proportional to the error of the focal length: true 60 degrees reads 18 % too
+low, true 90 degrees 43 % too high. `depth_frac` in [S1] and [V8] is the share of a track's displacement
+along the viewing direction, so `depth_frac < 0.3` selects tracks that hardly depend on the assumption.
+
 #### (1c) Camera ego-motion
 ```bash
 python main.py --mode ego --source_video_path PATH/TO/VIDEO
@@ -393,7 +401,7 @@ part of `single_all`/`mul_all` and unit-tested under `tests/`):
 
 | Mode | Output | What it measures |
 |------|--------|------------------|
-| `pet` | [I1]pet_conflicts.csv | **Post-encroachment time** pedestrian↔vehicle surrogate-safety conflicts (PET < 1.5 s = severe); pure time gap, robust to scale error |
+| `pet` | [I1]pet_conflicts.csv | **Post-encroachment time** pedestrian↔vehicle surrogate-safety conflicts (PET < 1.5 s = severe); pure time gap in 1 m cells on the road |
 | `vehicle_speed` | [V8]vehicle_speed.csv | Per-vehicle **metric speed profiles** (median/p85/max, at-crosswalk vs mid-block) with reliable flag |
 | `headway` | [V11]headway_stats.csv | **Time-headway distribution** at the counting line: shifted-exponential fit, platoon fraction, flow |
 | `signal_timing` | [P10]signal_timing.csv | **Phase-relative crossing starts**: anticipatory starts, startup latency, red-clearance exposure |

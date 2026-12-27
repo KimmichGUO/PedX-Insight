@@ -14,13 +14,12 @@ Algorithm
 For each pair of [B2] tracks with >= `min_overlap_s` seconds of shared
 frames:
 
-* same-frame foot-point gap in metres via ``scale(y)`` evaluated at the
-  pair's mean foot row ([S2] stripe calibration when ``quality == 'good'``
-  and per-track implied heights are plausible; otherwise the mean of the two
-  per-track scales from [S1], falling back to a bbox-height / height-prior
-  scale computed directly from [B2]).  Ego motion cancels within a frame, so
-  the gap needs no ego compensation.
-* velocity cosine of ego-compensated, median-smoothed step vectors on the
+* same-frame gap in metres between the two positions on the road
+  (`modules/ground_plane.py`; [S2] stripe calibration when ``quality == 'good'``
+  and per-track implied heights are plausible, otherwise the plane from the
+  pedestrian heights of the video).  Ego motion cancels within a frame, so the
+  gap needs no ego compensation.
+* velocity cosine of the ego-compensated, smoothed steps on the road, on the
   shared frame grid ([B3] camera path subtracted when available).
 * an edge is created when a contiguous run of shared samples with
   ``gap < gap_max_m`` spans >= `sustain_s` seconds AND over that run
@@ -55,6 +54,7 @@ import os
 import numpy as np
 import pandas as pd
 
+from modules.ground_plane import GroundPlane, frame_size, pedestrian_plane, smooth_row
 from modules.paths import RESULTS_ROOT
 from modules.speed.speed_estimation import _resolve_assumed_height_m, _rolling_median
 
@@ -85,14 +85,24 @@ DEFAULT_FPS = 30.0
 # pure core
 # --------------------------------------------------------------------------
 
-def _pair_edge(ga, gb, cam_at, scale_fn, gap_max_m, gap_std_max_m, cos_min,
-               sustain_s, min_overlap_s, max_hole_s, smooth_window):
+def _foot_series(g, cam_at, smooth_window):
+    """One track: image foot point (x, y), the same without camera motion (still_x, still_y)."""
+    t = g["timestamp"].to_numpy(dtype=float)
+    x = (g["x1"].to_numpy(dtype=float) + g["x2"].to_numpy(dtype=float)) / 2.0
+    y = g["y2"].to_numpy(dtype=float)
+    cx, cy = cam_at(g["frame_id"].to_numpy(dtype=float))
+    # The rows are smoothed because one pixel is up to several decimetres of depth.
+    return pd.DataFrame({
+        "frame_id": g["frame_id"], "timestamp": t, "x": x, "y": smooth_row(t, y),
+        "still_x": _rolling_median(x - cx, smooth_window),
+        "still_y": smooth_row(t, _rolling_median(y - cy, smooth_window))})
+
+
+def _pair_edge(ga, gb, plane, tid_a, tid_b, gap_max_m, gap_std_max_m, cos_min,
+               sustain_s, min_overlap_s, max_hole_s):
     """Evaluate one track pair; return an edge dict or None.
 
-    `ga`/`gb` are per-track dataframes with frame_id, timestamp, x1..y2,
-    already de-duplicated on frame_id. `cam_at(frames) -> (cx, cy)` gives the
-    cumulative camera position; `scale_fn(y_mean, tid_a, tid_b)` returns a
-    px-per-metre array evaluated at the pair's mean foot rows.
+    `ga`/`gb` come from `_foot_series`; `plane` is the pair's GroundPlane.
     """
     m = pd.merge(ga, gb, on="frame_id", suffixes=("_a", "_b"))
     if len(m) < 2:
@@ -102,36 +112,24 @@ def _pair_edge(ga, gb, cam_at, scale_fn, gap_max_m, gap_std_max_m, cos_min,
     if t[-1] - t[0] < min_overlap_s:
         return None
 
-    fxa = (m["x1_a"].to_numpy(dtype=float) + m["x2_a"].to_numpy(dtype=float)) / 2.0
-    fya = m["y2_a"].to_numpy(dtype=float)
-    fxb = (m["x1_b"].to_numpy(dtype=float) + m["x2_b"].to_numpy(dtype=float)) / 2.0
-    fyb = m["y2_b"].to_numpy(dtype=float)
+    # Same-frame gap: ego motion cancels within a frame.
+    xa, ya = plane.to_ground(m["x_a"], m["y_a"])
+    xb, yb = plane.to_ground(m["x_b"], m["y_b"])
+    gap_m = np.nan_to_num(np.hypot(xa - xb, ya - yb), nan=np.inf)
 
-    # Same-frame gap: ego motion cancels within a frame -> raw pixels are fine.
-    gap_px = np.hypot(fxa - fxb, fya - fyb)
-    y_mean = (fya + fyb) / 2.0
-    tid_a = ga["track_id"].iloc[0]
-    tid_b = gb["track_id"].iloc[0]
-    scale = np.asarray(scale_fn(y_mean, tid_a, tid_b), dtype=float)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        gap_m = np.where(scale > 0, gap_px / scale, np.inf)
-
-    # Ego-compensated, smoothed positions for the step-vector cosine.
-    fr = m["frame_id"].to_numpy(dtype=float)
-    cx, cy = cam_at(fr)
-    ax = _rolling_median(fxa - cx, smooth_window)
-    ay = _rolling_median(fya - cy, smooth_window)
-    bx = _rolling_median(fxb - cx, smooth_window)
-    by = _rolling_median(fyb - cy, smooth_window)
-    dax, day = np.diff(ax), np.diff(ay)
-    dbx, dby = np.diff(bx), np.diff(by)
-    na = np.hypot(dax, day)
-    nb = np.hypot(dbx, dby)
+    # Ego-compensated steps on the road for the direction cosine.
     dt = np.diff(t)
+    valid = (dt > 0) & (dt <= max_hole_s)
+    steps = []
+    for k in "ab":
+        valid &= np.hypot(m[f"still_x_{k}"].diff(), m[f"still_y_{k}"].diff())[1:] >= SPEED_EPS_PX
+        gx, gy, known = plane.path(*(m[f"{c}_{k}"].to_numpy() for c in ("x", "y", "still_x", "still_y")))
+        valid &= known
+        steps.append(np.array([np.diff(gx), np.diff(gy)]))
+    norm = np.hypot(*steps[0]) * np.hypot(*steps[1])
+    valid &= norm > 0
     cos = np.full(len(m) - 1, np.nan)
-    valid = (na >= SPEED_EPS_PX) & (nb >= SPEED_EPS_PX) & (dt > 0) & (dt <= max_hole_s)
-    if valid.any():
-        cos[valid] = (dax[valid] * dbx[valid] + day[valid] * dby[valid]) / (na[valid] * nb[valid])
+    cos[valid] = (steps[0] * steps[1]).sum(axis=0)[valid] / norm[valid]
 
     # Sustained-proximity runs: consecutive shared samples with gap < gap_max
     # and no hole longer than max_hole_s.
@@ -168,7 +166,7 @@ def _pair_edge(ga, gb, cam_at, scale_fn, gap_max_m, gap_std_max_m, cos_min,
     return best
 
 
-def detect_group_edges(tracks_df, cam_at=None, scale_fn=None,
+def detect_group_edges(tracks_df, cam_at=None, plane_fn=None,
                        gap_max_m=GAP_MAX_M, gap_std_max_m=GAP_STD_MAX_M,
                        cos_min=COS_MIN, sustain_s=SUSTAIN_S,
                        min_overlap_s=MIN_OVERLAP_S, max_hole_s=MAX_HOLE_S,
@@ -176,20 +174,20 @@ def detect_group_edges(tracks_df, cam_at=None, scale_fn=None,
     """All pairwise social edges in a [B2]-shaped dataframe.
 
     Returns a list of edge dicts {a, b, mean_gap_m, gap_std_m, mean_vel_cos,
-    co_duration_s}.  `cam_at` defaults to a static camera; `scale_fn` defaults
-    to 1 px per metre (tests pass their own constant).
+    co_duration_s}.  `cam_at` defaults to a static camera; `plane_fn(tid_a, tid_b)`
+    returns the GroundPlane of a pair and defaults to 1 px per metre seen from above.
     """
     if cam_at is None:
         cam_at = lambda f: (np.zeros_like(f, dtype=float), np.zeros_like(f, dtype=float))
-    if scale_fn is None:
-        scale_fn = lambda y, ta, tb: np.ones_like(np.asarray(y, dtype=float))
+    if plane_fn is None:
+        plane_fn = lambda ta, tb: GroundPlane(0.0, 1.0)
 
     per_track = {}
     for tid, g in tracks_df.groupby("track_id"):
         g = g.drop_duplicates(subset="frame_id").sort_values("frame_id").reset_index(drop=True)
         if len(g) < 2:
             continue
-        per_track[tid] = g
+        per_track[tid] = _foot_series(g, cam_at, smooth_window)
 
     tids = sorted(per_track.keys())
     starts = np.array([per_track[t]["timestamp"].iloc[0] for t in tids], dtype=float)
@@ -201,9 +199,9 @@ def detect_group_edges(tracks_df, cam_at=None, scale_fn=None,
         overlap_s = np.minimum(ends[ii], ends[ii + 1:]) - np.maximum(starts[ii], starts[ii + 1:])
         for jj in ii + 1 + np.flatnonzero(~(overlap_s < min_overlap_s)):
             gb = per_track[tids[jj]]
-            e = _pair_edge(ga, gb, cam_at, scale_fn, gap_max_m, gap_std_max_m,
-                           cos_min, sustain_s, min_overlap_s, max_hole_s,
-                           smooth_window)
+            e = _pair_edge(ga, gb, plane_fn(tids[ii], tids[jj]), tids[ii], tids[jj],
+                           gap_max_m, gap_std_max_m, cos_min, sustain_s,
+                           min_overlap_s, max_hole_s)
             if e is not None:
                 edges.append(e)
     return edges
@@ -349,33 +347,21 @@ def _make_cam_at(ego_csv):
     return cam_at
 
 
-def _make_scale_fn(tracks_df, scale_csv, speed_csv, video_name, mapping_csv):
-    """scale(y) resolver: [S2] good stripe fit (with per-track implied-height
-    plausibility guard, mirroring [S1]) -> per-frame a*y+b; otherwise the mean
-    of the two tracks' constant scales ([S1] scale_px_per_m_median when
-    present, else bbox-height / height-prior straight from [B2])."""
+def _make_plane_fn(tracks_df, scale_csv, output_dir, video_name, mapping_csv):
+    """plane_fn(tid_a, tid_b) -> GroundPlane of a pair: a good [S2] stripe fit when it
+    implies a sane stature for BOTH tracks (mirroring [S1]), else the video's
+    pedestrian-height plane moved to the mean bbox height of the two."""
+    assumed_h, _src = _resolve_assumed_height_m(video_name, mapping_csv)
+    size = frame_size(output_dir, tracks_df)
+    video_plane = pedestrian_plane(tracks_df, assumed_h, size)
     stripe = None
     if _readable(scale_csv):
         try:
             sc = pd.read_csv(scale_csv)
             if not sc.empty and str(sc.iloc[0].get("quality")) == "good":
-                stripe = (float(sc.iloc[0]["a"]), float(sc.iloc[0]["b"]))
+                stripe = GroundPlane(float(sc.iloc[0]["a"]), float(sc.iloc[0]["b"]), size)
         except Exception as e:
             print(f"[social_groups][warn] stripe calibration read failed: {e}")
-
-    s1_scale = {}
-    if _readable(speed_csv):
-        try:
-            sp = pd.read_csv(speed_csv)
-            if not sp.empty and "scale_px_per_m_median" in sp.columns:
-                for _, r in sp.iterrows():
-                    v = r["scale_px_per_m_median"]
-                    if pd.notna(v) and float(v) > 0:
-                        s1_scale[r["track_id"]] = float(v)
-        except Exception as e:
-            print(f"[social_groups][warn] [S1] speed read failed: {e}")
-
-    assumed_h, _src = _resolve_assumed_height_m(video_name, mapping_csv)
 
     # per-track median bbox height and median foot row from [B2]
     tstats = {}
@@ -383,32 +369,16 @@ def _make_scale_fn(tracks_df, scale_csv, speed_csv, video_name, mapping_csv):
         h = (g["y2"] - g["y1"]).to_numpy(dtype=float)
         tstats[tid] = (float(np.median(h)), float(np.median(g["y2"].to_numpy(dtype=float))))
 
-    def const_scale(tid):
-        v = s1_scale.get(tid)
-        if v is not None:
-            return v
-        mh = tstats.get(tid, (0.0, 0.0))[0]
-        return mh / assumed_h if mh > 1 else None
+    def sane(tid):
+        h, y = tstats[tid]
+        s = float(stripe.scale(y))
+        return s > 1 and 0.9 <= h / s <= 2.8
 
-    def fn(y_mean, tid_a, tid_b):
-        y_mean = np.asarray(y_mean, dtype=float)
-        vals = [v for v in (const_scale(tid_a), const_scale(tid_b)) if v]
-        const = float(np.mean(vals)) if vals else 1.0
-        if stripe is None:
-            return np.full_like(y_mean, const)
-        a, b = stripe
-        # plausibility guard: the stripe scale must imply a sane stature for
-        # BOTH tracks at their own depth, else fall back to the constant.
-        for tid in (tid_a, tid_b):
-            mh, my = tstats.get(tid, (None, None))
-            if mh is None:
-                continue
-            s = a * my + b
-            implied_h = (mh / s) if s > 1 else float("inf")
-            if not (0.9 <= implied_h <= 2.8):
-                return np.full_like(y_mean, const)
-        s = a * y_mean + b
-        return np.where(s > 1, s, const)
+    def fn(tid_a, tid_b):
+        if stripe is not None and sane(tid_a) and sane(tid_b):
+            return stripe
+        h, y = np.array([tstats[tid_a], tstats[tid_b]]).T
+        return video_plane.through_person(y, h, assumed_h)
 
     return fn
 
@@ -418,7 +388,7 @@ def _make_scale_fn(tracks_df, scale_csv, speed_csv, video_name, mapping_csv):
 # --------------------------------------------------------------------------
 
 def run_social_groups(video_path, tracks_csv=None, ego_csv=None, scale_csv=None,
-                      speed_csv=None, crossing_csv=None, meta_csv=None,
+                      crossing_csv=None, meta_csv=None,
                       mapping_csv="mapping.csv",
                       output_groups_csv=None, output_crossings_csv=None,
                       gap_max_m=GAP_MAX_M, gap_std_max_m=GAP_STD_MAX_M,
@@ -447,8 +417,6 @@ def run_social_groups(video_path, tracks_csv=None, ego_csv=None, scale_csv=None,
         ego_csv = os.path.join(output_dir, "[B3]ego_motion.csv")
     if scale_csv is None:
         scale_csv = os.path.join(output_dir, "[S2]scale_calibration.csv")
-    if speed_csv is None:
-        speed_csv = os.path.join(output_dir, "[S1]pedestrian_speed.csv")
     if crossing_csv is None:
         crossing_csv = os.path.join(output_dir, "[C3]crossing_judge.csv")
     if meta_csv is None:
@@ -472,9 +440,9 @@ def run_social_groups(video_path, tracks_csv=None, ego_csv=None, scale_csv=None,
         return _write_empty("Trajectory CSV empty or malformed.")
 
     cam_at = _make_cam_at(ego_csv)
-    scale_fn = _make_scale_fn(tracks, scale_csv, speed_csv, video_name, mapping_csv)
+    plane_fn = _make_plane_fn(tracks, scale_csv, output_dir, video_name, mapping_csv)
 
-    edges = detect_group_edges(tracks, cam_at=cam_at, scale_fn=scale_fn,
+    edges = detect_group_edges(tracks, cam_at=cam_at, plane_fn=plane_fn,
                                gap_max_m=gap_max_m, gap_std_max_m=gap_std_max_m,
                                cos_min=cos_min, sustain_s=sustain_s,
                                min_overlap_s=min_overlap_s, max_hole_s=max_hole_s,

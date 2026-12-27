@@ -3,7 +3,9 @@
 For every [C3] crossing, compute the minimum time gap between the pedestrian and
 any vehicle occupying the same ground-plane cell — the standard video-based
 surrogate-safety measure (PET < 1.5 s = serious conflict). PET is a pure time
-difference, so monocular-scale errors only perturb the cell size, not the gap.
+difference, so monocular-scale errors only perturb the cell size, not the gap. The
+cells must be squares on the ROAD: a square of image pixels covers about ten metres
+of depth at 15 m, and reports people and vehicles that never met as PET = 0.
 
 Pipeline:
   1. Ego-compensate both agents with [B3]: subtract the interpolated CUMULATIVE
@@ -12,10 +14,10 @@ Pipeline:
      on a static clip is harmless; the old global `median step_px >= 1` switch left
      partially-panning videos fully uncompensated). Each crossing is then gated on
      LOCAL camera sanity over its own conflict window (see below).
-  2. Grid the ground plane into ~1 m cells with one pixel side per crossing:
-     [S2] a*y+b at the pedestrian's median image row when quality=='good' (with
-     an implied-stature sanity guard),
-     else the pedestrian's own [S1] scale_px_per_m_median, else a bbox-height prior.
+  2. Turn both tracks into metres on the road (modules/ground_plane.py) and grid it
+     into 1 m cells. The plane is [S2] when quality=='good' (with an implied-stature
+     sanity guard), else the video's pedestrian-height plane moved to the pedestrian's
+     own height. [S1]'s row for the pedestrian only decides `scale_source`.
   3. Stamp per-cell occupancy intervals: pedestrian foot point ((x1+x2)/2, y2)
      from [B2] restricted to [started_frame, ended_frame] +/- pad_s; vehicle ground
      point from [V7] (all frames, lightly densified so fast vehicles cannot skip cells).
@@ -63,6 +65,7 @@ import os
 import numpy as np
 import pandas as pd
 
+from modules.ground_plane import GroundPlane, frame_size, pedestrian_plane, smooth_row
 from modules.paths import RESULTS_ROOT
 from modules.speed.speed_estimation import (
     EGO_SMOOTH_SAMPLES,
@@ -227,13 +230,14 @@ def _window_expansion(exp, f0, f1):
 def pet_from_tracks(ped_df, veh_df, scale_fn, max_pet_s=10.0, gap_break_s=1.0):
     """Pure core: minimum PET between ONE pedestrian and each vehicle track.
 
-    ped_df: columns t, x, y — ego-compensated ground (foot) points of one pedestrian.
+    ped_df: columns t, x, y — ego-compensated ground (foot) points of one pedestrian,
+            in metres on the road (scale_fn = 1) or in pixels.
     veh_df: columns t, x, y, veh_track_id, veh_type — ego-compensated vehicle
             ground points (any number of tracks).
-    scale_fn: y_px -> local pixels-per-metre (cell side).
+    scale_fn: y -> length of a cell side (1 m) in the units of x and y.
 
     Returns a list of dicts (one per vehicle sharing >= 1 cell within max_pet_s):
-    {veh_track_id, veh_type, min_pet_s, first_agent, cell_y_px, n_shared_cells}.
+    {veh_track_id, veh_type, min_pet_s, first_agent, cell_y, n_shared_cells}.
     Overlapping occupancy (a true joint presence) counts as PET = 0.
     """
     rows = []
@@ -278,7 +282,7 @@ def pet_from_tracks(ped_df, veh_df, scale_fn, max_pet_s=10.0, gap_break_s=1.0):
                 "veh_type": mode.iloc[0] if not mode.empty else None,
                 "min_pet_s": best[0],
                 "first_agent": best[1],
-                "cell_y_px": best[2],
+                "cell_y": best[2],
                 "n_shared_cells": n_shared,
             })
     return rows
@@ -471,6 +475,8 @@ def run_pet_conflicts(video_path, tracks_csv=None, vehicle_csv=None, crossing_cs
             if pd.notna(v) and float(v) > 0:
                 s1_scale[r["track_id"]] = float(v)
     assumed_height_m, _hsrc = _resolve_assumed_height_m(video_name, mapping_csv)
+    size = frame_size(output_dir, ped, veh)
+    video_plane = pedestrian_plane(ped, assumed_height_m, size)
 
     # --- vehicles: ego-compensated, smoothed ground points (computed once) ---
     veh = veh.sort_values(["track_id", "timestamp"])
@@ -480,7 +486,7 @@ def run_pet_conflicts(video_path, tracks_csv=None, vehicle_csv=None, crossing_cs
         cx, cy = cam_at(ts)
         gx = _rolling_median((vg["x1"].to_numpy(dtype=float) + vg["x2"].to_numpy(dtype=float)) / 2.0 - cx,
                              smooth_window)
-        gy = _rolling_median(vg["y2"].to_numpy(dtype=float) - cy, smooth_window)
+        gy = smooth_row(ts, _rolling_median(vg["y2"].to_numpy(dtype=float) - cy, smooth_window))
         vtype = vg["vtype"] if "vtype" in vg.columns else pd.Series(["unknown"] * len(vg))
         vparts.append(pd.DataFrame({"t": ts, "x": gx, "y": gy,
                                     "veh_track_id": vid, "veh_type": vtype.to_numpy()}))
@@ -524,27 +530,20 @@ def run_pet_conflicts(video_path, tracks_csv=None, vehicle_csv=None, crossing_cs
         median_h = float(np.median(h_px))
         med_row = float(np.median(g["y2"].to_numpy(dtype=float)))
 
-        # scale priority: [S2] good (stature-sane) -> [S1] track median -> bbox prior
-        scale_fn, scale_source = None, None
+        # plane priority: [S2] good (stature-sane) -> pedestrian heights
+        plane, scale_source = None, None
         if stripe_a is not None:
             s_med = stripe_a * med_row + stripe_b
             implied_h = (median_h / s_med) if s_med > 1 else float("inf")
             if MIN_IMPLIED_HEIGHT_M <= implied_h <= MAX_IMPLIED_HEIGHT_M:
-                # Constant: the cell grid lives in ego-compensated coordinates, where
-                # y is not an image row.
-                scale_fn = lambda yy, c=s_med: c
+                plane = GroundPlane(stripe_a, stripe_b, size)
                 scale_source = "stripe_ground_plane"
-        if scale_fn is None and tid in s1_scale:
-            const = s1_scale[tid]
-            scale_fn = lambda yy, c=const: c
-            scale_source = "s1_track_median"
-        if scale_fn is None:
+        if plane is None:
             if median_h <= 1:
                 _nan_row(tid, "none", _unknown_cam)
                 continue
-            const = median_h / assumed_height_m
-            scale_fn = lambda yy, c=const: c
-            scale_source = "bbox_height_prior"
+            plane = video_plane.through_person(g["y2"], h_px, assumed_height_m)
+            scale_source = "s1_track_median" if tid in s1_scale else "bbox_height_prior"
 
         # pedestrian window: [started, ended] +/- pad_s (frames are [B2]-native units)
         start_f = float(cr["started_frame"]) - pad_s * fps
@@ -578,17 +577,21 @@ def run_pet_conflicts(video_path, tracks_csv=None, vehicle_csv=None, crossing_cs
             _nan_row(tid, scale_source, cam_fields)
             continue
 
+        # Image coordinates of the first frame of the window: rows below the horizon need
+        # the camera displacement since then, not the cumulative one of the whole video.
         cx, cy = cam_at(ts)
-        ped_df = pd.DataFrame({
-            "t": ts,
-            "x": _rolling_median((w["x1"].to_numpy(dtype=float) + w["x2"].to_numpy(dtype=float)) / 2.0 - cx,
-                                 smooth_window),
-            "y": _rolling_median(w["y2"].to_numpy(dtype=float) - cy, smooth_window),
-        })
+        x0, y0 = cx[0], cy[0]
+        ped_x, ped_y = plane.to_ground(
+            _rolling_median((w["x1"].to_numpy(dtype=float) + w["x2"].to_numpy(dtype=float)) / 2.0 - cx,
+                            smooth_window) + x0,
+            smooth_row(ts, _rolling_median(w["y2"].to_numpy(dtype=float) - cy, smooth_window)) + y0)
+        ped_df = pd.DataFrame({"t": ts, "x": ped_x, "y": ped_y}).dropna()
         lo = int(np.searchsorted(veh_t, wt0, side="left"))
         hi = int(np.searchsorted(veh_t, wt1, side="right"))
         vsub = veh_pts.iloc[lo:hi]
-        conflicts = pet_from_tracks(ped_df, vsub, scale_fn,
+        veh_x, veh_y = plane.to_ground(vsub["x"] + x0, vsub["y"] + y0)
+        vsub = vsub.assign(x=veh_x, y=veh_y).dropna(subset=["x", "y"])
+        conflicts = pet_from_tracks(ped_df, vsub, lambda metres: 1.0,
                                     max_pet_s=max_pet_s, gap_break_s=gap_break_s)
         med_dt = float(np.median(np.diff(ts))) if len(ts) > 1 else float("inf")
         if not conflicts:
@@ -605,7 +608,7 @@ def run_pet_conflicts(video_path, tracks_csv=None, vehicle_csv=None, crossing_cs
                 "veh_type": c["veh_type"],
                 "min_pet_s": round(pet, 3),
                 "first_agent": c["first_agent"],
-                "cell_y_px": round(float(c["cell_y_px"]), 1),
+                "cell_y_px": round(float(plane.to_row(c["cell_y"]) - y0), 1),
                 "n_shared_cells": c["n_shared_cells"],
                 "severity": severity,
                 "scale_source": scale_source,

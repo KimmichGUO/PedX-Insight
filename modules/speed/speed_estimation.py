@@ -3,16 +3,20 @@
 This is the first module that actually MEASURES a pedestrian's speed from the
 footage, rather than importing a city-level constant. Pipeline (Priority #1):
 
-  foot-point -> smoothing -> ego-motion compensation -> metric scale -> region split
+  foot-point -> smoothing -> ego-motion compensation -> position on the road -> region split
 
 * Foot-point ((x1+x2)/2, y2) = ground contact; the ground plane is valid there.
 * Smoothing: a short rolling median on the foot series kills box jitter.
 * Ego-motion: if [B3]ego_motion.csv says the camera is moving, subtract the camera's
   displacement so we measure the pedestrian's motion, not the camera's.
 * Metric scale: a walking adult's stature is ~constant, so bbox height in pixels
-  encodes the LOCAL pixels-per-metre scale at their image depth -> per-step local
-  scale handles perspective without calibration (rung B). A global lane-width scale
-  from [V5] is computed as an independent cross-check when available (rung A-lite).
+  encodes the LOCAL pixels-per-metre scale at their image depth (rung B). A global
+  lane-width scale from [V5] is computed as an independent cross-check when available
+  (rung A-lite).
+* Position: `modules/ground_plane.py` turns foot points into metres on the road. Dividing
+  the image displacement by the scale instead loses almost all motion toward or away from
+  the camera. `depth_frac` is the share of a track's displacement along the viewing
+  direction, the part that depends on the assumed field of view.
 * Region split: [C3]crossing_judge started/ended frames separate free-flow WALKING
   speed from curb-to-curb CROSSING speed and a decision/start delay.
 
@@ -28,6 +32,13 @@ import re
 import numpy as np
 import pandas as pd
 
+from modules.ground_plane import (
+    GroundPlane,
+    frame_size,
+    height_jitter,
+    pedestrian_plane,
+    smooth_row,
+)
 from modules.mapping_utils import clean_mapping, find_city_in_mapping
 from modules.paths import RESULTS_ROOT
 
@@ -62,7 +73,7 @@ OUTPUT_COLUMNS = [
     "net_speed_mps", "decision_delay_s", "is_running", "mean_speed_mps",
     "median_bbox_h_px", "height_cv", "assumed_height_m", "scale_px_per_m_median",
     "scale_source", "lane_scale_px_per_m", "camera_moving", "median_bbox_aspect",
-    "ego_regime", "ego_static_frac", "traj_source", "reliable",
+    "ego_regime", "ego_static_frac", "depth_frac", "traj_source", "reliable",
 ]
 
 
@@ -102,13 +113,13 @@ def _rolling_median(a, w=3):
     return out
 
 
-def chord_speeds(t, x, y, scale, valid, span_s=1.0):
+def chord_speeds(t, x, y, valid, span_s=1.0):
     """Speed in m/s of each step, from the displacement over about `span_s` seconds.
 
     A single step is shorter than a tenth of a second on dense tracks, where one pixel of
-    box jitter already reads as walking. Step i joins samples i and i + 1; `scale` (px/m)
-    and `valid` have one entry per step. A window stays inside its run of valid steps.
-    Invalid steps are NaN.
+    box jitter already reads as walking. `x` and `y` are positions in metres. Step i joins
+    samples i and i + 1; `valid` has one entry per step. A window stays inside its run of
+    valid steps. Invalid steps are NaN.
     """
     out = np.full(len(t) - 1, np.nan)
     edges = np.flatnonzero(np.diff(np.r_[False, valid, False].astype(np.int8)))
@@ -121,7 +132,7 @@ def chord_speeds(t, x, y, scale, valid, span_s=1.0):
         a = np.minimum(np.searchsorted(ts, begin - 0.002, side="left"), steps) + first
         b = np.maximum(np.searchsorted(ts, begin + span_s + 0.002, side="right") - 1,
                        steps + 1) + first
-        out[first:last] = np.hypot(x[b] - x[a], y[b] - y[a]) / scale[first:last] / (t[b] - t[a])
+        out[first:last] = np.hypot(x[b] - x[a], y[b] - y[a]) / (t[b] - t[a])
     return out
 
 
@@ -388,6 +399,8 @@ def run_speed_estimation(video_path, trajectory_csv=None, mapping_csv="mapping.c
         except Exception:
             pass
 
+    size = frame_size(output_dir, df)
+    video_plane = pedestrian_plane(df, assumed_height_m, size)
     rows = []
     for track_id, g in df.groupby("track_id"):
         g = g.sort_values("timestamp").reset_index(drop=True)
@@ -426,20 +439,26 @@ def run_speed_estimation(video_path, trajectory_csv=None, mapping_csv="mapping.c
             if not (0.9 <= implied_h <= 2.8):
                 use_stripe = False
 
-        step_speeds, step_scales, step_dts, per_step = [], [], [], []
+        # Position on the road in metres. The horizon follows this pedestrian's own height
+        # unless the crosswalk stripes calibrate the plane.
+        plane = (GroundPlane(stripe_a, stripe_b, size) if use_stripe
+                 else video_plane.through_person(raw_fy, h_px, assumed_height_m))
+        row_img, row_still = smooth_row(t, foot_y_img), smooth_row(t, foot_y)
+        ground_x, ground_y, on_ground = plane.path(
+            _rolling_median(raw_fx, smooth_window), row_img, foot_x, row_still)
+
+        step_scales, step_dts = [], []
         n_moving_steps = 0
-        scales = np.full(len(g) - 1, np.nan)
+        valid = np.zeros(len(g) - 1, dtype=bool)
         for i in range(len(g) - 1):
             dt = t[i + 1] - t[i]
             h_avg = 0.5 * (h_px[i] + h_px[i + 1])
-            if dt <= 0 or h_avg <= 1:
-                per_step.append(None)
+            if dt <= 0 or h_avg <= 1 or not on_ground[i]:
                 continue
             # Discard steps taken while the camera translates: the uncompensated radial
             # flow would be counted as pedestrian motion.
             if not static_at(fr[i + 1]):
                 n_moving_steps += 1
-                per_step.append(None)
                 continue
             if use_stripe:
                 # ground-plane scale at the IMAGE foot row (rung A); degenerate near/above
@@ -450,32 +469,29 @@ def run_speed_estimation(video_path, trajectory_csv=None, mapping_csv="mapping.c
                     scale = h_avg / assumed_height_m
             else:
                 scale = h_avg / assumed_height_m
-            # foot series is already ego-compensated
+            # Outlier guard on the image displacement: an identity switch jumps in one step.
             dxp = foot_x[i + 1] - foot_x[i]
             dyp = foot_y[i + 1] - foot_y[i]
-            v = (math.hypot(dxp, dyp) / scale) / dt
-            if v > max_step_speed_mps:
-                per_step.append(None)
+            if (math.hypot(dxp, dyp) / scale) / dt > max_step_speed_mps:
                 continue
-            step_speeds.append(v)
             step_scales.append(scale)
             step_dts.append(dt)
-            scales[i] = scale
-            per_step.append(v)
+            valid[i] = True
 
-        if not step_speeds:
+        if not valid.any():
             continue
+        step_speeds = (np.hypot(np.diff(ground_x), np.diff(ground_y))[valid] / np.diff(t)[valid])
         median_scale = float(np.median(step_scales))
         # Fraction of this track's usable steps taken with a non-translating camera.
         total_considered = len(step_speeds) + n_moving_steps
         ego_static_frac = (len(step_speeds) / total_considered) if total_considered else 0.0
 
-        # net (chord) speed; foot series is already ego-compensated. A chord that spans
+        # net (chord) speed; the path is already ego-compensated. A chord that spans
         # camera-translation intervals is contaminated end-to-end, so refuse it there.
-        net_dx = foot_x[-1] - foot_x[0]
-        net_dy = foot_y[-1] - foot_y[0]
-        net_dt = t[-1] - t[0]
-        net_speed = (math.hypot(net_dx, net_dy) / median_scale) / net_dt if net_dt > 0 else float("nan")
+        net_dx, net_dy, net_dt = ground_x[-1], ground_y[-1], t[-1] - t[0]
+        net_speed = math.hypot(net_dx, net_dy) / net_dt if net_dt > 0 else float("nan")
+        moved = abs(net_dx) + abs(net_dy)
+        depth_frac = abs(net_dy) / moved if moved > 0 else float("nan")
         if ego_static_frac < 0.8:
             net_speed = float("nan")
 
@@ -494,11 +510,11 @@ def run_speed_estimation(video_path, trajectory_csv=None, mapping_csv="mapping.c
                 # A few contaminated intervals are tolerable; a driving stretch is not.
                 win_flags = [static_at(fr[k]) for k in range(a + 1, b + 1)]
                 win_static = (sum(win_flags) / len(win_flags)) >= CROSSING_STATIC_MIN_FRAC if win_flags else False
-                cdx = foot_x[b] - foot_x[a]
-                cdy = foot_y[b] - foot_y[a]
+                cdx = ground_x[b] - ground_x[a]
+                cdy = ground_y[b] - ground_y[a]
                 cdt = t[b] - t[a]
-                if cdt > 0 and win_static:
-                    crossing_speed = (math.hypot(cdx, cdy) / median_scale) / cdt
+                if cdt > 0 and win_static and on_ground[a:b].all():
+                    crossing_speed = math.hypot(cdx, cdy) / cdt
             # decision delay: contiguous near-stationary time just before crossing start.
             # No observations before the start (track begins mid-crossing) -> unknown (NaN),
             # not a false 0.0.
@@ -507,8 +523,8 @@ def run_speed_estimation(video_path, trajectory_csv=None, mapping_csv="mapping.c
                 delay = 0.0
                 j = start_idx - 1
                 # Windows end at the crossing start, so the walk itself is not included.
-                before = np.array([v is not None for v in per_step]) & (np.arange(len(per_step)) < start_idx)
-                slow = chord_speeds(t, foot_x, foot_y, scales, before)
+                before = valid & (np.arange(len(valid)) < start_idx)
+                slow = chord_speeds(t, ground_x, ground_y, before)
                 while j >= 0 and slow[j] < WAIT_SPEED_MPS:
                     delay += (t[j + 1] - t[j])
                     j -= 1
@@ -526,7 +542,7 @@ def run_speed_estimation(video_path, trajectory_csv=None, mapping_csv="mapping.c
         # An uncompensated translating camera is the single largest speed-inflation source,
         # so a track measured mostly while driving is never reliable.
         reliable = bool(median_dt <= 0.2 and n_steps >= min_samples
-                        and median_h >= 40 and height_cv < 0.35 and aspect_ok
+                        and median_h >= 40 and height_jitter(h_px, w_px) < 0.35 and aspect_ok
                         and ego_static_frac >= 0.8)
 
         rows.append({
@@ -548,6 +564,7 @@ def run_speed_estimation(video_path, trajectory_csv=None, mapping_csv="mapping.c
             "median_bbox_aspect": round(median_aspect, 3) if median_aspect == median_aspect else None,
             "ego_regime": ego_regime,
             "ego_static_frac": round(ego_static_frac, 3),
+            "depth_frac": round(depth_frac, 3) if depth_frac == depth_frac else None,
             "traj_source": traj_source,
             "reliable": reliable,
         })

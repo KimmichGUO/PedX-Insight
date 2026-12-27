@@ -4,7 +4,7 @@ Per-vehicle metric speed time-series statistics from the dense vehicle track dum
 [V7]vehicle_tracks.csv: median / 85th-percentile / max speed, split into the
 crosswalk band vs mid-block. Mirrors the [S1] pedestrian pipeline:
 
-  ground point -> ego-motion compensation -> smoothing -> metric scale -> stats
+  ground point -> ego-motion compensation -> smoothing -> position on the road -> stats
 
 * Ground point ((x1+x2)/2, y2) = the vehicle's road-contact point, where the
   ground-plane scale is valid (the bbox centre used by the counter is NOT).
@@ -51,6 +51,12 @@ rows whenever both exist, so the disagreement above stays visible in the output.
 Sources 3 and 4 are never flagged reliable when a pedestrian cross-check exists
 and rejects them.
 
+The scale converts sideways motion only. Most vehicles drive toward or away from the
+camera, so speeds are measured between positions on the road (`modules/ground_plane.py`).
+`depth_frac` is the share of a track's displacement along the viewing direction, the part
+that depends on the assumed field of view. Sources 4 and 5 have no depth information and
+stay limited to sideways tracks.
+
 --------------------------------------------------------------------------------
 CAMERA MOTION  (audit fix: reliable was 0 for all 138,830 tracks)
 --------------------------------------------------------------------------------
@@ -93,6 +99,13 @@ import os
 import numpy as np
 import pandas as pd
 
+from modules.ground_plane import (
+    GroundPlane,
+    _theil_sen,
+    fit_ped_height_plane,
+    frame_size,
+    smooth_row,
+)
 from modules.paths import RESULTS_ROOT
 from modules.speed.speed_estimation import (
     ASSUMED_LANE_WIDTH_M,
@@ -115,17 +128,6 @@ PAN_LIMIT_PX = 200.0                # now applied to the LOCAL (per-track) ego d
 MIN_SCALE_PX_PER_M = 0.1            # below this a scale(y) row is degenerate -> skip step
 MIN_EGO_STATIC_FRAC = 0.8           # mirrors [S1]: a mostly-driving track is never reliable
 
-# --- pedestrian-height ground-plane fit -------------------------------------------------
-PED_MIN_BBOX_H_PX = 20.0
-PED_MIN_BBOX_W_PX = 4.0
-PED_MIN_ASPECT = 1.4                # upright-person bbox aspect band, as in [S1]
-PED_MAX_ASPECT = 5.0
-PED_MIN_SAMPLES_PER_TRACK = 5
-PED_MAX_HEIGHT_CV = 0.25            # a track whose box height jitters is not a scale sample
-PED_MIN_TRACKS = 10                 # below this the plane fit is not trustworthy
-PED_PLANE_MAX_PAIRS = 40000
-PED_PLANE_SEED = 0
-
 # A lane-derived scale is accepted only if it agrees with the pedestrian-height scale
 # within this factor; measured disagreement on the audited cities was 4.3x - 7.4x.
 SCALE_AGREEMENT_TOL = 1.5
@@ -141,7 +143,7 @@ OUTPUT_COLUMNS = [
     # --- appended by the scale / camera-gate audit fix (never reorder the above) ---
     "running_speed_mps", "stopped_frac", "scale_px_per_m_median",
     "scale_cross_check_ratio", "ego_regime", "ego_static_frac", "local_pan_px",
-    "n_crosswalk_boxes",
+    "n_crosswalk_boxes", "depth_frac",
 ]
 
 REQUIRED_V7_COLUMNS = {"frame_id", "timestamp", "track_id", "x1", "y1", "x2", "y2"}
@@ -151,83 +153,6 @@ PED_TRACK_SOURCES = ("[B2]dense_tracks.csv", "[B1]tracked_pedestrians.csv")
 # ---------------------------------------------------------------------------------------
 # ground-plane scale helpers
 # ---------------------------------------------------------------------------------------
-
-def _theil_sen(x, y, max_pairs=PED_PLANE_MAX_PAIRS, seed=PED_PLANE_SEED):
-    """Robust line fit y = a*x + b (median of pairwise slopes, median intercept).
-
-    Sampled rather than exhaustive so the cost stays bounded on large inputs; the
-    seed is fixed so the module is deterministic. Returns None when undetermined.
-    """
-    x = np.asarray(x, dtype=float)
-    y = np.asarray(y, dtype=float)
-    ok = np.isfinite(x) & np.isfinite(y)
-    x, y = x[ok], y[ok]
-    if x.size < 8:
-        return None
-    rng = np.random.default_rng(seed)
-    i = rng.integers(0, x.size, max_pairs)
-    j = rng.integers(0, x.size, max_pairs)
-    m = x[i] != x[j]
-    if int(m.sum()) < 20:
-        return None
-    a = float(np.median((y[i][m] - y[j][m]) / (x[i][m] - x[j][m])))
-    if not np.isfinite(a):
-        return None
-    return a, float(np.median(y - a * x))
-
-
-def fit_ped_height_plane(ped_df, assumed_height_m=1.7):
-    """Ground-plane scale(y) = a*y + b in px/m, from pedestrian bbox heights.
-
-    Each usable pedestrian track contributes ONE sample: (median ground row y2,
-    median bbox height / assumed_height_m). Per-track medians rather than raw
-    detections keep a single long track from dominating the fit.
-
-    Returns (a, b, n_tracks) or (None, None, 0) when the fit is not defensible
-    (too few tracks, non-positive slope, or a horizon at/below the samples).
-    """
-    need = {"track_id", "x1", "y1", "x2", "y2"}
-    if ped_df is None or len(ped_df) == 0 or not need.issubset(ped_df.columns):
-        return None, None, 0
-    d = ped_df[["track_id", "x1", "y1", "x2", "y2"]].astype(
-        {"x1": float, "y1": float, "x2": float, "y2": float}).copy()
-    d["h"] = d["y2"] - d["y1"]
-    d["w"] = d["x2"] - d["x1"]
-    d = d[(d["h"] > PED_MIN_BBOX_H_PX) & (d["w"] > PED_MIN_BBOX_W_PX)]
-    if d.empty:
-        return None, None, 0
-    aspect = d["h"] / d["w"]
-    d = d[(aspect >= PED_MIN_ASPECT) & (aspect <= PED_MAX_ASPECT)]
-    if d.empty:
-        return None, None, 0
-
-    g = d.groupby("track_id").agg(h=("h", "median"), y=("y2", "median"),
-                                  n=("h", "size"), sd=("h", "std"), mu=("h", "mean"))
-    g = g[g["n"] >= PED_MIN_SAMPLES_PER_TRACK]
-    if g.empty:
-        return None, None, 0
-    cv = g["sd"].fillna(0.0) / g["mu"].clip(lower=1e-6)
-    g = g[cv < PED_MAX_HEIGHT_CV]
-    if len(g) < PED_MIN_TRACKS:
-        return None, None, 0
-
-    fit = _theil_sen(g["y"].to_numpy(), (g["h"] / float(assumed_height_m)).to_numpy())
-    if fit is None:
-        return None, None, 0
-    a, b = fit
-    if a <= 0:
-        return None, None, 0                      # px/m must grow downward in the image
-    # The horizon (where scale -> 0) must sit ABOVE the rows the fit is built from.
-    # Tested at the 10th percentile, not the minimum: a handful of tracks always land
-    # near or above the horizon (tiny far detections, people on steps), and letting
-    # those veto the whole fit is what silently dropped whole cities back onto the
-    # discredited lane scale. Individual steps on degenerate rows are still skipped
-    # later by the MIN_SCALE_PX_PER_M check.
-    y_lo = float(np.percentile(g["y"].to_numpy(), 10))
-    if a * y_lo + b <= MIN_SCALE_PX_PER_M:
-        return None, None, 0
-    return a, b, int(len(g))
-
 
 def fit_lane_width_plane(lane_csv, assumed_lane_width_m=ASSUMED_LANE_WIDTH_M):
     """Ground-plane scale(y) = a*y + b from the [V5] left/right lane lines.
@@ -388,7 +313,7 @@ def compute_vehicle_speeds(veh_df, ego_df=None, stripe_ab=None, lane_scale_px_pe
                            ego_max_step_px=EGO_STATIC_MAX_STEP_PX,
                            ego_max_expansion=EGO_STATIC_MAX_EXPANSION,
                            min_ego_static_frac=MIN_EGO_STATIC_FRAC,
-                           stopped_speed_mps=STOPPED_SPEED_MPS):
+                           stopped_speed_mps=STOPPED_SPEED_MPS, size=None):
     """Pure core: [V7]-shaped dataframe in -> list of per-track result dicts out.
 
     veh_df columns: frame_id, timestamp, track_id, x1, y1, x2, y2 (+ optional vtype).
@@ -399,7 +324,9 @@ def compute_vehicle_speeds(veh_df, ego_df=None, stripe_ab=None, lane_scale_px_pe
     lane_scale_px_per_m: legacy global px/m from [V5], or None.
     ped_df: dense pedestrian tracks, used only for the forward-camera indicator.
     crosswalk_boxes: pre-padded [x1, y1, x2, y2] boxes (see _load_crosswalk_boxes).
+    size: (width, height) of the video frame; inferred from the boxes when None.
     """
+    size = size or frame_size(None, veh_df, ped_df)
     crosswalk_boxes = crosswalk_boxes or []
     n_boxes = len(crosswalk_boxes)
 
@@ -514,9 +441,14 @@ def compute_vehicle_speeds(veh_df, ego_df=None, stripe_ab=None, lane_scale_px_pe
 
         # --- per-step speeds -------------------------------------------------------
         step_static = static_flags(fr[1:]) if len(fr) > 1 else np.zeros(0, dtype=bool)
-        speeds, midpoints, used_scales = [], [], []
+        midpoints, used_scales = [], []
+        valid = np.zeros(len(g) - 1, dtype=bool)
         n_considered = 0
+        ground_x = ground_y = np.zeros(len(g))
         if scale_source != "none":
+            plane = GroundPlane(*(plane_ab or (0.0, const_scale)), size)
+            ground_x, ground_y, on_ground = plane.path(
+                x_img, smooth_row(t, y_img), foot_x, smooth_row(t, foot_y))
             for i in range(len(g) - 1):
                 dt = t[i + 1] - t[i]
                 if dt <= 0:
@@ -526,12 +458,12 @@ def compute_vehicle_speeds(veh_df, ego_df=None, stripe_ab=None, lane_scale_px_pe
                     scale = 0.5 * ((a * y_img[i] + b) + (a * y_img[i + 1] + b))
                 else:
                     scale = const_scale
-                if scale is None or scale <= MIN_SCALE_PX_PER_M:
+                if scale is None or scale <= MIN_SCALE_PX_PER_M or not on_ground[i]:
                     continue
+                # Outlier guard on the image displacement: an identity switch jumps in one step.
                 dxp = foot_x[i + 1] - foot_x[i]
                 dyp = foot_y[i + 1] - foot_y[i]
-                v = (math.hypot(dxp, dyp) / scale) / dt
-                if v > max_step_speed_mps:
+                if (math.hypot(dxp, dyp) / scale) / dt > max_step_speed_mps:
                     continue
                 n_considered += 1
                 # A step measured while the camera translates is contaminated by
@@ -539,11 +471,12 @@ def compute_vehicle_speeds(veh_df, ego_df=None, stripe_ab=None, lane_scale_px_pe
                 # 2.10 m/s across the step_px bins on Chicago). Drop it, as [S1] does.
                 if i < step_static.size and not step_static[i]:
                     continue
-                speeds.append(v)
+                valid[i] = True
                 used_scales.append(scale)
                 midpoints.append((0.5 * (x_img[i] + x_img[i + 1]),
                                   0.5 * (y_img[i] + y_img[i + 1])))
 
+        speeds = np.hypot(np.diff(ground_x), np.diff(ground_y))[valid] / np.diff(t)[valid]
         n_steps = len(speeds)
         at_crosswalk = _in_any_box(midpoints, box_array)
         cw_speeds = [v for v, inside in zip(speeds, at_crosswalk) if inside]
@@ -551,8 +484,11 @@ def compute_vehicle_speeds(veh_df, ego_df=None, stripe_ab=None, lane_scale_px_pe
         ego_static_frac = (n_steps / n_considered) if n_considered else 0.0
         pan_px = local_pan(fr[0], fr[-1])
         pan_ok = pan_px <= pan_limit_px
+        sideways, toward = abs(ground_x[-1]), abs(ground_y[-1])
         scale_ok = (scale_source in ("stripe_ground_plane", "ped_height_plane")
-                    or (scale_source in ("lane_width_plane", "lane_width") and lane_agrees))
+                    or (scale_source == "lane_width_plane" and lane_agrees)
+                    or (scale_source == "lane_width" and lane_agrees
+                        and sideways > LATERAL_RATIO * toward))
         reliable = bool(n_steps >= min_reliable_steps and scale_ok and pan_ok
                         and ego_static_frac >= min_ego_static_frac)
 
@@ -581,6 +517,8 @@ def compute_vehicle_speeds(veh_df, ego_df=None, stripe_ab=None, lane_scale_px_pe
             "ego_static_frac": round(ego_static_frac, 3),
             "local_pan_px": round(pan_px, 1),
             "n_crosswalk_boxes": n_boxes,
+            "depth_frac": (round(toward / (sideways + toward), 3)
+                           if n_steps and sideways + toward > 0 else None),
         })
     return rows
 
@@ -674,7 +612,8 @@ def run_vehicle_speed(video_path, vehicle_tracks_csv=None, output_csv=None,
         crosswalk_boxes=crosswalk_boxes, max_step_speed_mps=max_step_speed_mps,
         smooth_window=smooth_window, min_reliable_steps=min_reliable_steps,
         pan_limit_px=pan_limit_px, ped_plane_ab=ped_plane_ab,
-        lane_plane_ab=lane_plane_ab, ped_df=ped_df)
+        lane_plane_ab=lane_plane_ab, ped_df=ped_df,
+        size=frame_size(output_dir, veh_df, ped_df))
 
     out = pd.DataFrame(rows, columns=OUTPUT_COLUMNS)
     out.to_csv(output_csv, index=False)

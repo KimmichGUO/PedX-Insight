@@ -38,6 +38,7 @@ modules/paths.py            RESULTS_ROOT (env PEDX_RESULTS_ROOT, default analysi
 modules/pipeline.py         stage graph, concurrent execution, manifests, resume
 modules/detection.py        inference settings every Ultralytics call must pass
 modules/frames.py           sampled and indexed frame access (use instead of read loops or seeks)
+modules/ground_plane.py     positions on the road in metres (use instead of px / scale)
 modules/light_state.py      observed traffic-light state (unseen is unknown, never the last colour)
 modules/provenance.py       [A0] per-mode provenance (git sha, weights digest, packages)
 modules/completeness.py     shared "is this folder fully analysed" gate for both aggregators
@@ -214,6 +215,12 @@ evidence rule, completeness gate, `'1.0'` flag tokens, city join, NA cluster ids
   means not observed.
 - **Road width in metres is always blank.** The image method recovers neither a synthetic 7 m nor a
   5 m road. `[E5]` keeps the width in warped-image pixels, which is not comparable between videos.
+- **Never divide an image displacement by px/m to get metres.** That is valid for sideways motion
+  only. Use `modules/ground_plane.py`, and test new kinematic code with the pinhole camera in
+  `tests/test_ground_plane.py`. Before this module existed, a vehicle that drove along the street
+  read about a fifth of its speed, and a pedestrian walking toward the camera counted as waiting.
+  `[S1]`, `[V8]`, `[P3]`, `[P11]`, `[I1]`, `[I2]` and `[I3]` files written earlier have to be recomputed;
+  these modules read CSVs only, so the videos are not needed.
 - **`[P3]` waiting time and `[C5]` red-light running have no ground truth.** They stay
   `experimental` in the metric policy and out of published tables until someone labels them.
 - **`[E7]` files without a run manifest are `invalid_legacy`**, even those that the segmentation

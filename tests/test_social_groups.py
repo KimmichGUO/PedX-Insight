@@ -10,9 +10,9 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import numpy as np
 import pandas as pd
 
+from modules.ground_plane import GroundPlane
 from modules.insights.social_groups import (
     CROSSINGS_COLUMNS,
     GROUPS_COLUMNS,
@@ -47,14 +47,14 @@ def make_track(tid, t0=0.0, dur=10.0, x0=0.0, y0=400.0, vx=0.0, vy=0.0,
 
 
 def const_scale(value):
-    return lambda y, ta, tb: np.full(len(np.asarray(y, dtype=float)), value)
+    return lambda ta, tb: GroundPlane(0.0, value)
 
 
 def test_co_moving_pair():
     """Two tracks 1.0 m apart co-moving for 10 s -> exactly one 2-group."""
     df = pd.DataFrame(make_track(1, y0=400.0, vx=28.0)
                       + make_track(2, y0=420.0, vx=28.0))   # 20 px = 1.0 m gap
-    edges = detect_group_edges(df, scale_fn=const_scale(SCALE))
+    edges = detect_group_edges(df, plane_fn=const_scale(SCALE))
     assert len(edges) == 1, f"expected 1 edge, got {edges}"
     e = edges[0]
     assert {e["a"], e["b"]} == {1, 2}
@@ -78,7 +78,7 @@ def test_passer_by_excluded():
         # gap < 1.5 m only while |dx| < sqrt(30^2-10^2) = 28.3 px,
         # i.e. 56.6 px / 56 px/s ~ 1.0 s.
         + make_track(3, y0=410.0, x0=-140.0, vx=84.0))
-    edges = detect_group_edges(df, scale_fn=const_scale(SCALE))
+    edges = detect_group_edges(df, plane_fn=const_scale(SCALE))
     pairs = {frozenset((e["a"], e["b"])) for e in edges}
     assert pairs == {frozenset((1, 2))}, f"passer-by not excluded: {pairs}"
     _rows, comps = build_group_rows(edges)
@@ -94,7 +94,7 @@ def test_chain_component():
         + make_track(2, y0=424.0, vx=28.0)     # 1.2 m from 1
         + make_track(3, y0=448.0, vx=28.0)     # 1.2 m from 2, 2.4 m from 1
         + make_track(4, y0=472.0, vx=28.0))
-    edges = detect_group_edges(df, scale_fn=const_scale(SCALE))
+    edges = detect_group_edges(df, plane_fn=const_scale(SCALE))
     pairs = {frozenset((e["a"], e["b"])) for e in edges}
     assert pairs == {frozenset((1, 2)), frozenset((2, 3)), frozenset((3, 4))}, pairs
     comps = connected_components(edges)
@@ -142,8 +142,8 @@ def test_scale_invariance():
     doubled = base.copy()
     for c in ("x1", "y1", "x2", "y2"):
         doubled[c] = doubled[c] * 2.0
-    e1 = detect_group_edges(base, scale_fn=const_scale(SCALE))
-    e2 = detect_group_edges(doubled, scale_fn=const_scale(2 * SCALE))
+    e1 = detect_group_edges(base, plane_fn=const_scale(SCALE))
+    e2 = detect_group_edges(doubled, plane_fn=const_scale(2 * SCALE))
     p1 = {frozenset((e["a"], e["b"])) for e in e1}
     p2 = {frozenset((e["a"], e["b"])) for e in e2}
     assert p1 == p2 == {frozenset((1, 2))}, (p1, p2)
@@ -170,9 +170,9 @@ def test_end_to_end_and_empty_guard():
         # 2) full fixture: pair (1,2) + 1 s passer-by (3); tracks 1,2 cross
         vdir = os.path.join("analysis_results", "vid1")
         os.makedirs(vdir, exist_ok=True)
-        b2 = pd.DataFrame(make_track(1, y0=400.0, vx=28.0)
-                          + make_track(2, y0=420.0, vx=28.0)
-                          + make_track(3, y0=410.0, x0=-140.0, vx=84.0))
+        b2 = pd.DataFrame(make_track(1, vx=28.0)
+                          + make_track(2, x0=20.0, vx=28.0)
+                          + make_track(3, x0=-140.0, vx=84.0))
         b2.to_csv(os.path.join(vdir, "[B2]dense_tracks.csv"), index=False)
         pd.DataFrame([
             {"track_id": 1, "crossed": True, "started_frame": 300.0,
@@ -189,7 +189,7 @@ def test_end_to_end_and_empty_guard():
         g_csv, c_csv = run_social_groups("vid1.mp4")
         groups = pd.read_csv(g_csv)
         # no [S1]/[S2] -> height-prior scale = 40 px / 1.70 m = 23.5 px/m,
-        # so the 20 px gap is 0.85 m -> a group; passer-by still excluded.
+        # so the 20 px sideways gap is 0.85 m -> a group; passer-by still excluded.
         assert sorted(groups["track_id"].tolist()) == [1, 2], groups
         assert (groups["n_members"] == 2).all()
         assert (groups["mean_gap_m"] - 0.85).abs().max() < 0.02, groups

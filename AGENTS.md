@@ -229,6 +229,12 @@ evidence rule, completeness gate, `'1.0'` flag tokens, city join, NA cluster ids
   for; titles show some do not depict that city (e.g. Paris2 "How does a blind girl cross the
   road in the UK?", NewYork3 a campaign video). Localization (`--mode localize`) or a manual
   eligibility check is needed before city-level claims.
+- **`mapping.csv` comes from [crowd-dataset/crowd](https://github.com/crowd-dataset/crowd)** (CC BY 4.0).
+  `gmp` is the metropolitan product in US$ bn. A third of its values were national GDP until
+  2026-12-27. `docs/mapping_corrections_2026-12.csv` logs every corrected cell with its evidence.
+  `docs/mapping_open_questions_2026-12.csv` lists videos whose seconds two places still claim.
+  `tests/test_mapping_integrity.py` rejects new conflicts. Remove a video from the list when you
+  resolve it. The source dataset has errors too, so check the video title before copying a value.
 - `summary_data/all_time_info.csv` (used by `statistics_with_pdf_save.py` section 1 and the
   Visualizer's `analysis_seconds`) is produced by `get_all_video_info.py` from the per-video
   `[A3]analysis_time.csv` files that `run.py` writes — videos analyzed via bare `main.py`

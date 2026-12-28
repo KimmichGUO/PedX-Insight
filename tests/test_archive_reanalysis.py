@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from modules import completeness, pipeline
+from modules.localization import localize
 from scripts import reanalyze_archive as worker
 
 
@@ -48,7 +49,8 @@ def fake_contract(monkeypatch):
 class Tools:
     def __init__(self, *, fail_analysis=None, zero_output=False, wrong_id=False,
                  short_media=False, wrong_location=False, change_source=False, interrupt=False,
-                 missing_sections=False, shifted_section=False):
+                 missing_sections=False, shifted_section=False, fail_localization=False):
+        self.fail_localization = fail_localization
         self.calls, self.windows = [], {}
         self.fail_analysis, self.zero_output, self.wrong_id = fail_analysis, zero_output, wrong_id
         self.short_media, self.wrong_location = short_media, wrong_location
@@ -100,6 +102,13 @@ class Tools:
         elif any(Path(part).name == "localize.py" for part in command):
             source = Path(command[command.index("--source_video_path") + 1])
             folder = Path(env["PEDX_RESULTS_ROOT"]) / source.stem
+            # The real script caches under its working directory.
+            cache = Path(cwd) / worker.LOCALIZATION_CACHE / "clip" / "mapillary"
+            cache.mkdir(parents=True, exist_ok=True)
+            (cache / "ref_img_store.npz").write_bytes(b"0" * (worker.KEEP_CACHED_BYTES + 1))
+            (cache / "mly_ref_meta.json").write_text("{}", encoding="utf-8")
+            if self.fail_localization:
+                raise subprocess.CalledProcessError(1, command)
             with (folder / "[L1]localization.csv").open("w", newline="", encoding="utf-8") as stream:
                 writer = csv.DictWriter(stream, fieldnames=["status", "lat", "lon", "source_video_sha256", "analysis_run_id", "localized_at"])
                 writer.writeheader()
@@ -207,6 +216,26 @@ def test_resume_uses_pipeline_resume_and_same_source_location(tmp_path, fake_con
             assert "--resume-failed" in call["command"]
             assert Path(call["env"]["PEDX_RESULTS_ROOT"]).is_relative_to(args.work_root)
     assert states(args)[0]["status"] == "complete_review_pending"
+
+
+def cached_files(args):
+    return {path.name for path in args.work_root.glob(f"media/*/{worker.LOCALIZATION_CACHE}/**/*") if path.is_file()}
+
+
+def test_localized_video_keeps_only_the_small_cache_files(tmp_path, fake_contract):
+    args, tools = arguments(tmp_path, [row(), row("Qh1n6VVKgn0", name="Ulm1")]), Tools()
+    assert worker.run_worker(args, tools) == 0
+    assert cached_files(args) == {"mly_ref_meta.json"}
+    assert Path(localize.OSM_CACHE_DIR).name == worker.LOCALIZATION_CACHE
+    assert [state["localization"]["cache_bytes_removed"] for state in states(args)] == [worker.KEEP_CACHED_BYTES + 1] * 2
+    folders = [call["cwd"] for call in tools.calls if any(Path(part).name == "localize.py" for part in call["command"])]
+    assert len(set(folders)) == 2 and all(folder.parent == args.work_root / "media" for folder in folders)
+
+
+def test_failed_localization_keeps_its_cache_for_the_retry(tmp_path, fake_contract):
+    args = arguments(tmp_path)
+    assert worker.run_worker(args, Tools(fail_localization=True)) == 1
+    assert cached_files(args) == {"ref_img_store.npz", "mly_ref_meta.json"}
 
 
 def test_pilot_and_full_interval_never_overwrite_each_other(tmp_path):

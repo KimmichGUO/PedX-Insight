@@ -20,6 +20,9 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 READY = "ready_for_reanalysis_location_pending"
 MIN_FREE_BYTES = 20 * 1024 ** 3
+# localize.py keeps its cache under this name in its working directory.
+LOCALIZATION_CACHE = "osm_localization_cache"
+KEEP_CACHED_BYTES = 1024 ** 2
 
 
 def now():
@@ -192,6 +195,23 @@ def run_command(command, *, cwd, env, log_path=None, timeout=None):
 def disk_guard(root):
     if shutil.disk_usage(root).free < MIN_FREE_BYTES:
         raise RuntimeError("Work disk has less than the required 20 GiB free")
+
+
+def prune_localization_cache(cache):
+    """Delete the large cached files, about 2.4 GB of street images per video.
+
+    The small files stay. They list the reference images that the result rests on. The
+    localization tool downloads missing images again, so a later rerun still works.
+    """
+    removed = 0
+    for path in list(cache.rglob("*")):
+        if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(cache.resolve()):
+            continue
+        size = path.stat().st_size
+        if size > KEEP_CACHED_BYTES:
+            path.unlink()
+            removed += size
+    return removed
 
 
 def wait_for_gpu(args, env, runner, sleeper):
@@ -407,14 +427,15 @@ def run_worker(args, runner=run_command, sleeper=time.sleep):
                     runner([args.python, "-B", str(REPO / "modules" / "localization" / "localize.py"),
                             "--source_video_path", str(media), "--city", job["city"] + ", " + job["country"],
                             "--osm_python", args.osm_python, "--no-splat", "--no-aerial"],
-                           cwd=args.work_root / "media", env=child_env, log_path=log_path)
+                           cwd=media_dir, env=child_env, log_path=log_path)
                     location = current_localization(folder, source_hash)
                 if location is None or digest(media) != source_hash:
                     raise RuntimeError("Localization returned without a usable source-bound position")
                 manifest = current_analysis(folder, source_hash, window)
                 state["localization"] = {"status": "complete", "origin_run_id": location.get("analysis_run_id"),
                     "target_analysis_run_id": manifest["run_id"], "source_video_sha256": source_hash,
-                    "localized_at": location.get("localized_at")}
+                    "localized_at": location.get("localized_at"),
+                    "cache_bytes_removed": prune_localization_cache(media_dir / LOCALIZATION_CACHE)}
                 state["status"] = "complete_review_pending"
                 save()
             except KeyboardInterrupt:

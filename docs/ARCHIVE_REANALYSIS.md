@@ -63,3 +63,12 @@ To analyze, omit `--prepare-only` and provide `--osm-python PATH\TO\OSM\python.e
 not stop other GPU jobs. `--device cpu` clears CUDA visibility for each child. A 20 GiB
 free-disk guard runs before work. Results remain unverified pending a separate,
 source-bound filming-location review. The worker never changes eligibility or publishes.
+
+Localization caches about 2.4 GB of street images per video in the video's media
+directory. The worker deletes cached files above 1 MiB once the localization succeeds and
+records the amount in the video's state. The smaller files stay, including the list of
+reference images. A failed localization keeps its cache for the retry. To localize a
+finished video again, the tool has to download the images again.
+
+Install a CUDA build of PyTorch in the localization environment. Localizing the same
+5-minute clip took 6 minutes on an RTX 4090 and 28 minutes on the CPU, with identical tracks.
